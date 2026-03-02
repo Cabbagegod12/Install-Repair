@@ -1,8 +1,6 @@
-# ============================================
+
 # SCRIPT 2 — Repair + Install KB (Summary + Interactive)
-# Windows 11 23H2+ / Silent-capable / Ninja RMM
-# Logs: C:\Temp\NinjaKBLogs\Install.log
-#
+
 # Exit Codes:
 #   0  = Installed OK
 #   10 = Already installed
@@ -11,18 +9,16 @@
 #   31 = Reboot pending
 #   40 = Unrecoverable CBS corruption
 #   99 = Missing parameters / Unknown error / DISM needs elevation
-# ============================================
+# =
 
 param(
     [string]$KB  = "",
     [string]$URL = ""
 )
 
-# Try to ensure we can run even on restricted systems (current process only)
 try {
     Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue
 } catch {
-    # ignore – if policy is locked by GPO, this just fails silently
 }
 
 $ErrorActionPreference = "SilentlyContinue"
@@ -42,10 +38,7 @@ function Write-Log {
 
 Write-Log "=== Install/Repair Script Started ==="
 
-# --- Parameter handling: named, positional, then interactive ---
 
-# Fallback to positional args if script is called like:
-#   .\InstallRepair.ps1 KB5034765 https://...
 if (-not $KB -and $args.Count -ge 1) {
     $KB = $args[0]
 }
@@ -53,7 +46,6 @@ if (-not $URL -and $args.Count -ge 2) {
     $URL = $args[1]
 }
 
-# Interactive prompts only if still missing (for manual use / double-click)
 if (-not $KB) {
     $KB = Read-Host "Enter the KB number (example: KB5034765)"
 }
@@ -67,18 +59,16 @@ if (-not $URL) {
 
 Write-Log "DEBUG: Effective parameters -> KB='${KB}' URL='${URL}'"
 
-# --- Summary variables ---
+
 $Summary_OS     = "Unknown"
 $Summary_Action = "None"
 $Summary_Result = "Unknown"
 $Summary_Reboot = "No"
 
-# --- OS Info ---
 $os = Get-CimInstance Win32_OperatingSystem
 $Summary_OS = "$($os.Caption) Build $($os.BuildNumber)"
 Write-Log "OS: $Summary_OS"
 
-# --- Pending reboot check ---
 if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") {
     $Summary_Reboot = "Yes"
     $Summary_Result = "Blocked by pending reboot"
@@ -87,7 +77,6 @@ if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based S
     exit 31
 }
 
-# --- Validate parameters one last time ---
 if ([string]::IsNullOrWhiteSpace($KB) -or [string]::IsNullOrWhiteSpace($URL)) {
     $Summary_Result = "Missing KB or URL parameter"
     Write-Log "ERROR: KB and URL parameters are required."
@@ -130,7 +119,6 @@ if ($exit -ne 0) {
         exit 99
     }
 
-    # Other non-zero = real servicing failure
     $Summary_Result = "Unrecoverable CBS corruption (DISM failed)"
     Write-Log "DISM failed with exit code ${exit}"
     Write-Log "Summary: OS: $Summary_OS | Action: Repair | Result: CBS Corruption | Reboot: No"
@@ -139,7 +127,6 @@ if ($exit -ne 0) {
 
 Write-Log "Repair Phase: DISM completed successfully."
 
-# --- Check if KB is already installed AFTER repair ---
 $existing = Get-HotFix -Id $KB -ErrorAction SilentlyContinue
 if ($existing) {
     $Summary_Result = "Already installed"
@@ -148,7 +135,6 @@ if ($existing) {
     exit 10
 }
 
-# --- Download KB ---
 Write-Log "Download Phase: Downloading ${KB}..."
 
 $tempDir  = "C:\Temp"
@@ -169,7 +155,6 @@ catch {
 
 Write-Log "Download Phase: Completed. File: $tempPath"
 
-# --- Install KB silently ---
 Write-Log "Install Phase: Installing ${KB} via WUSA..."
 
 $proc = Start-Process wusa.exe -ArgumentList "`"$tempPath`" /quiet /norestart" -WindowStyle Hidden -Wait -PassThru
@@ -196,4 +181,5 @@ switch ($proc.ExitCode) {
         Write-Log "Summary: OS: $Summary_OS | Action: Install ${KB} | Result: Failed | Reboot: No"
         exit 30
     }
+
 }
