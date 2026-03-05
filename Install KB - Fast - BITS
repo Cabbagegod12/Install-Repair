@@ -1,299 +1,273 @@
-# ============================================
-# NINJA PASTE — Install KB from Local MSU OR Microsoft Catalog URL
-# Download method: BITS (fast/resumable)
-# Logs: C:\Temp\NinjaKBLogs\InstallOnly.log
-#
-# Exit Codes:
-#   0  = Installed OK (or installed + reboot required)
-#   10 = Already installed
-#   20 = Source missing / Download failed
-#   30 = Install failed
-#   31 = Reboot pending (before install)
-#   32 = Not applicable / Superseded
-#   98 = Timed out
-#   99 = Missing config / Other error
-# ============================================
+# ================= CONFIG =================
+$CfgKB = "KB5077181"
 
-# ================== CONFIG (EDIT THESE) ==================
-$CfgKB          = "KB5077181"
+# Use ONE of these:
+$CfgLocalMsu  = ""
+$CfgSourceUrl = "https://catalog.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/XXXX/windows11.0-kb5077181-x64.msu"
 
-# Choose ONE of these sources:
-$CfgLocalMsu    = ""   # e.g. "C:\KBRepo\Windows11.0-KB5077181-x64.msu"  (leave blank if using URL)
-$CfgSourceUrl   = "https://catalog.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/....../windows11.0-kb5077181-x64_....msu"
+$CfgMaxMinutes = 60
+$CfgKeepMsu    = $true
+# ==========================================
 
-$CfgMaxMinutes  = 60
-$CfgKeepMsu     = $true   # keeps staged copy in C:\Temp; set $false to delete it after install
-# =========================================================
+try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force } catch {}
 
-try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue } catch {}
 $ErrorActionPreference = "SilentlyContinue"
 
-# --- Logging ---
+# ---------- Logging ----------
 $LogDir = "C:\Temp\NinjaKBLogs"
-if (!(Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
-$Log = Join-Path $LogDir "InstallOnly.log"
+$Log = "$LogDir\InstallOnly.log"
+
+if (!(Test-Path $LogDir)) {
+    New-Item $LogDir -ItemType Directory -Force | Out-Null
+}
 
 function Write-Log {
-    param([string]$msg)
-    "$((Get-Date -Format "yyyy-MM-dd HH:mm:ss"))`t$msg" | Out-File -FilePath $Log -Append -Encoding UTF8
+    param($msg)
+    "$((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) `t $msg" |
+        Out-File $Log -Append -Encoding utf8
 }
 
+# ---------- CBS Tail ----------
 function Tail-CBS {
-    param([int]$Lines = 60)
     try {
-        Write-Log "CBS Tail ($Lines lines):"
-        Get-Content C:\Windows\Logs\CBS\CBS.log -Tail $Lines | ForEach-Object { Write-Log "CBS: $_" }
-    } catch {
-        Write-Log "CBS Tail failed: $($_.Exception.Message)"
+        Write-Log "CBS tail:"
+        Get-Content C:\Windows\Logs\CBS\CBS.log -Tail 40 |
+        ForEach-Object { Write-Log "CBS: $_" }
+    }
+    catch {
+        Write-Log "CBS read failed"
     }
 }
 
-function Is-KBInstalled {
-    param([string]$KbId)
+# ---------- Check if KB installed ----------
+function Test-KBInstalled {
+
+    param($kb)
+
     try {
-        $pkg = Get-WindowsPackage -Online | Where-Object {
-            $_.PackageName -match [Regex]::Escape($KbId) -and $_.PackageState -eq "Installed"
-        }
-        return [bool]$pkg
-    } catch {
-        try {
-            $out = & dism.exe /online /Get-Packages /Format:Table 2>$null
-            return ($out -match [Regex]::Escape($KbId))
-        } catch { return $false }
-    }
-}
-
-function Get-LatestInstalledRollupFix {
-    try {
-        $pkgs = Get-WindowsPackage -Online | Where-Object {
-            $_.PackageName -like "*Package_for_RollupFix*" -and $_.PackageState -eq "Installed"
-        }
-        if (-not $pkgs) { return $null }
-
-        $pkgs |
-          Select-Object PackageName, PackageState,
-            @{n="Version";e={ if ($_.PackageName -match "~~(\d+\.\d+\.\d+\.\d+)") { $matches[1] } else { "" }}} |
-          Where-Object { $_.Version } |
-          Sort-Object {[version]$_.Version} -Descending |
-          Select-Object -First 1
-    } catch { return $null }
-}
-
-function Download-FileBITS {
-    param(
-        [Parameter(Mandatory=$true)][string]$SourceUrl,
-        [Parameter(Mandatory=$true)][string]$DestinationPath
-    )
-
-    Import-Module BitsTransfer -ErrorAction SilentlyContinue | Out-Null
-
-    # Ensure no stale partial file is blocking us
-    try {
-        if (Test-Path $DestinationPath) {
-            $len = (Get-Item $DestinationPath).Length
-            if ($len -lt 1024) { Remove-Item -Force $DestinationPath -ErrorAction SilentlyContinue }
+        $pkgs = Get-WindowsPackage -Online
+        foreach ($pkg in $pkgs) {
+            if ($pkg.PackageName -match $kb -and $pkg.PackageState -eq "Installed") {
+                return $true
+            }
         }
     } catch {}
 
-    Write-Log "BITS: Starting download"
-    Write-Log "BITS: Source=$SourceUrl"
-    Write-Log "BITS: Dest=$DestinationPath"
-
-    $job = Start-BitsTransfer -Source $SourceUrl -Destination $DestinationPath -Asynchronous -ErrorAction Stop
-
-    $lastPct = -1
-    $lastBytes = -1
-    $start = Get-Date
-
-    while ($true) {
-        Start-Sleep -Seconds 5
-
-        try { $job = Get-BitsTransfer -Id $job.Id -ErrorAction Stop } catch { throw "BITS job disappeared." }
-
-        switch ($job.JobState) {
-            "Connecting" { }
-            "Transferring" { }
-            "Transferred" {
-                Complete-BitsTransfer -BitsJob $job
-                Write-Log "BITS: Completed successfully."
-                break
-            }
-            "Error" {
-                $err = $job.Error | Select-Object -First 1
-                try { Remove-BitsTransfer -BitsJob $job -Confirm:$false | Out-Null } catch {}
-                throw "BITS: Error. Code=$($err.ErrorCode) Desc=$($err.Description)"
-            }
-            "TransientError" {
-                # BITS will retry on its own, but log it
-                $err = $job.Error | Select-Object -First 1
-                Write-Log "BITS: TransientError (will retry). Code=$($err.ErrorCode) Desc=$($err.Description)"
-            }
-            default {
-                Write-Log "BITS: State=$($job.JobState)"
-            }
-        }
-
-        # progress logging (only when it changes)
-        $pct = 0
-        if ($job.BytesTotal -gt 0) {
-            $pct = [math]::Floor(($job.BytesTransferred / $job.BytesTotal) * 100)
-        }
-
-        if ($pct -ne $lastPct -or $job.BytesTransferred -ne $lastBytes) {
-            Write-Log "BITS: $pct% ($($job.BytesTransferred)/$($job.BytesTotal) bytes) State=$($job.JobState)"
-            $lastPct = $pct
-            $lastBytes = $job.BytesTransferred
-        }
-
-        # safety: if BITS never makes progress for ages, you’ll see it in log; main script timeout covers overall runtime
-        if (((Get-Date) - $start).TotalHours -gt 6) {
-            try { Remove-BitsTransfer -BitsJob $job -Confirm:$false | Out-Null } catch {}
-            throw "BITS: Aborted after 6 hours."
-        }
-    }
-
-    if (!(Test-Path $DestinationPath) -or (Get-Item $DestinationPath).Length -lt 1024) {
-        throw "BITS: Download finished but file missing/too small."
-    }
+    return $false
 }
 
-# =========================
-# Script Start
-# =========================
+# ---------- Download (BITS + curl fallback) ----------
+function Download-File {
+
+    param($url,$dest)
+
+    Write-Log "Download Source: $url"
+    Write-Log "Download Dest: $dest"
+
+    try {
+
+        Write-Log "Attempting BITS download..."
+
+        Import-Module BitsTransfer -ErrorAction SilentlyContinue
+
+        $svc = Get-Service BITS
+
+        if ($svc.Status -ne "Running") {
+            Write-Log "Starting BITS service"
+            Start-Service BITS
+            Start-Sleep 2
+        }
+
+        Start-BitsTransfer -Source $url -Destination $dest -ErrorAction Stop
+
+        if ((Test-Path $dest) -and ((Get-Item $dest).Length -gt 1000000)) {
+            Write-Log "BITS download completed"
+            return $true
+        }
+
+    } catch {
+        Write-Log "BITS failed"
+    }
+
+    # ---- curl fallback ----
+
+    Write-Log "Falling back to curl download"
+
+    $curl = "$env:SystemRoot\System32\curl.exe"
+
+    if (!(Test-Path $curl)) {
+        $curl = "curl.exe"
+    }
+
+    $proc = Start-Process $curl `
+        -ArgumentList "-L --retry 5 --retry-delay 2 --output `"$dest`" `"$url`"" `
+        -PassThru -WindowStyle Hidden
+
+    while (!$proc.HasExited) {
+
+        Start-Sleep 5
+
+        if (Test-Path $dest) {
+            $size = (Get-Item $dest).Length
+            Write-Log "Download progress: $size bytes"
+        }
+    }
+
+    if ((Test-Path $dest) -and ((Get-Item $dest).Length -gt 1000000)) {
+        Write-Log "Curl download completed"
+        return $true
+    }
+
+    Write-Log "Download failed"
+    return $false
+}
+
+# ---------- Start Script ----------
 Write-Log "=== Ninja KB Install Script Started ==="
-Write-Log "DEBUG CONFIG RAW: CfgKB='$CfgKB' CfgLocalMsu='$CfgLocalMsu' CfgSourceUrl='$CfgSourceUrl'"
 
-# --- Validate config ---
 if ([string]::IsNullOrWhiteSpace($CfgKB)) {
-    Write-Log "ERROR: Missing CfgKB in CONFIG block."
+    Write-Log "Missing KB"
     exit 99
 }
+
 $KB = $CfgKB
-if ($KB -notmatch "^KB") { $KB = "KB$KB" }
 
-$HasLocal = -not [string]::IsNullOrWhiteSpace($CfgLocalMsu)
-$HasUrl   = -not [string]::IsNullOrWhiteSpace($CfgSourceUrl)
-
-if (-not $HasLocal -and -not $HasUrl) {
-    Write-Log "ERROR: Provide either CfgLocalMsu OR CfgSourceUrl in CONFIG block."
-    exit 99
+if ($KB -notmatch "^KB") {
+    $KB = "KB$KB"
 }
 
-# --- OS info ---
 $os = Get-CimInstance Win32_OperatingSystem
 $Summary_OS = "$($os.Caption) Build $($os.BuildNumber)"
+
 Write-Log "OS: $Summary_OS"
-Write-Log "DEBUG CONFIG EFFECTIVE: KB='$KB' HasLocal='$HasLocal' HasUrl='$HasUrl'"
+Write-Log "Target KB: $KB"
 
-# --- Pending reboot check ---
-if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") {
-    Write-Log "Pending Reboot: Yes - aborting install."
-    Write-Log "Summary: OS: $Summary_OS | Action: None | Result: Blocked by pending reboot | Reboot: Yes"
-    exit 31
-}
+# ---------- Check installed ----------
+if (Test-KBInstalled $KB) {
 
-# --- Already installed? ---
-if (Is-KBInstalled -KbId $KB) {
-    Write-Log "KB ${KB} already installed (package check)."
+    Write-Log "KB already installed"
+
     Write-Log "Summary: OS: $Summary_OS | Action: None | Result: Already installed | Reboot: No"
+
     exit 10
 }
 
-# --- Prepare MSU path ---
-$tempDir  = "C:\Temp"
-$tempPath = Join-Path $tempDir "${KB}.msu"
-if (!(Test-Path $tempDir)) { New-Item -Path $tempDir -ItemType Directory -Force | Out-Null }
+# ---------- Prepare paths ----------
+$tempDir = "C:\Temp"
 
-# --- Source selection: Local OR URL (BITS) ---
-if ($HasLocal) {
-    if (Test-Path $CfgLocalMsu) {
-        Write-Log "Using local MSU: $CfgLocalMsu"
-        Copy-Item $CfgLocalMsu $tempPath -Force
-    } else {
-        Write-Log "ERROR: Local MSU not found at: $CfgLocalMsu"
-        Write-Log "Summary: OS: $Summary_OS | Action: Install ${KB} | Result: Local MSU missing | Reboot: No"
+if (!(Test-Path $tempDir)) {
+    New-Item $tempDir -ItemType Directory | Out-Null
+}
+
+$tempPath = "$tempDir\$KB.msu"
+
+# ---------- Source ----------
+if ($CfgLocalMsu -ne "") {
+
+    if (!(Test-Path $CfgLocalMsu)) {
+
+        Write-Log "Local MSU missing"
+
         exit 20
     }
-} else {
-    Write-Log "Download Phase: Downloading ${KB} from Microsoft Catalog via BITS..."
-    try {
-        Download-FileBITS -SourceUrl $CfgSourceUrl -DestinationPath $tempPath
-    } catch {
-        Write-Log "ERROR: Download failed (BITS): $($_.Exception.Message)"
-        Write-Log "Summary: OS: $Summary_OS | Action: Install ${KB} | Result: Download failed | Reboot: No"
+
+    Write-Log "Using local MSU"
+
+    Copy-Item $CfgLocalMsu $tempPath -Force
+}
+
+else {
+
+    if ($CfgSourceUrl -eq "") {
+
+        Write-Log "Missing download URL"
+
+        exit 99
+    }
+
+    $dl = Download-File $CfgSourceUrl $tempPath
+
+    if (!$dl) {
+
+        Write-Log "Download failed"
+
+        Write-Log "Summary: OS: $Summary_OS | Action: Install $KB | Result: Download failed"
+
         exit 20
     }
 }
 
-Write-Log "Using update file: $tempPath Size=$((Get-Item $tempPath).Length) bytes"
+Write-Log "File ready: $tempPath Size=$((Get-Item $tempPath).Length)"
 
-# --- Install via WUSA ---
-Write-Log "Install Phase: Installing ${KB} via WUSA (/quiet /norestart)..."
-Tail-CBS -Lines 25
+# ---------- Install ----------
+Write-Log "Installing via WUSA"
 
-$start   = Get-Date
-$timeout = [TimeSpan]::FromMinutes([Math]::Max(5, $CfgMaxMinutes))
+Tail-CBS
 
-$proc = Start-Process wusa.exe -ArgumentList "`"$tempPath`" /quiet /norestart" -WindowStyle Hidden -PassThru
+$proc = Start-Process wusa.exe `
+    -ArgumentList "`"$tempPath`" /quiet /norestart" `
+    -PassThru `
+    -WindowStyle Hidden
 
-while (-not $proc.HasExited) {
-    Start-Sleep -Seconds 10
-    if ((Get-Date) - $start -gt $timeout) {
-        try { $proc | Stop-Process -Force } catch {}
-        Write-Log "ERROR: Timed out after $CfgMaxMinutes minutes. Stopped WUSA."
-        Tail-CBS -Lines 150
-        Write-Log "Summary: OS: $Summary_OS | Action: Install ${KB} | Result: Timed out | Reboot: No"
+$start = Get-Date
+
+while (!$proc.HasExited) {
+
+    Start-Sleep 10
+
+    if ((Get-Date) - $start -gt (New-TimeSpan -Minutes $CfgMaxMinutes)) {
+
+        Write-Log "Install timed out"
+
+        Stop-Process $proc -Force
+
         exit 98
     }
 }
 
-Write-Log "WUSA Exit Code: $($proc.ExitCode)"
-Tail-CBS -Lines 150
+Write-Log "WUSA exit code: $($proc.ExitCode)"
+
+Tail-CBS
 
 switch ($proc.ExitCode) {
+
     0 {
-        if (Is-KBInstalled -KbId $KB) {
-            Write-Log "Install OK (verified)."
-            Write-Log "Summary: OS: $Summary_OS | Action: Install ${KB} | Result: Installed OK | Reboot: No"
-            if (-not $CfgKeepMsu) { try { Remove-Item -Force $tempPath } catch {} }
-            exit 0
-        } else {
-            Write-Log "WARNING: WUSA returned 0 but KB not detected."
-            Write-Log "Summary: OS: $Summary_OS | Action: Install ${KB} | Result: Unverified success | Reboot: No"
-            exit 30
-        }
-    }
-    3010 {
-        Write-Log "Install OK, reboot required."
-        Write-Log "Summary: OS: $Summary_OS | Action: Install ${KB} | Result: Installed OK (Pending reboot) | Reboot: Yes"
-        if (-not $CfgKeepMsu) { try { Remove-Item -Force $tempPath } catch {} }
+
+        Write-Log "Install successful"
+
         exit 0
     }
-    2359302 {
-        Write-Log "Not applicable (2359302)."
-        Write-Log "Summary: OS: $Summary_OS | Action: Install ${KB} | Result: Not applicable | Reboot: No"
-        if (-not $CfgKeepMsu) { try { Remove-Item -Force $tempPath } catch {} }
-        exit 32
+
+    3010 {
+
+        Write-Log "Install success reboot required"
+
+        exit 0
     }
+
     13 {
-        # WUSA sometimes uses 13 for "not applicable/superseded" on newer builds
-        if (Is-KBInstalled -KbId $KB) {
-            Write-Log "WUSA=13 but KB detected installed. Treating as already installed."
+
+        if (Test-KBInstalled $KB) {
+
+            Write-Log "WUSA returned 13 but KB detected installed"
+
             exit 10
         }
-        $latest = Get-LatestInstalledRollupFix
-        if ($latest) {
-            Write-Log "WUSA=13 and latest installed RollupFix is $($latest.Version). Likely superseded/not applicable."
-            Write-Log "Summary: OS: $Summary_OS | Action: Install ${KB} | Result: Not applicable/superseded | Reboot: No"
-            exit 32
-        }
-        Write-Log "WUSA=13 and KB not detected. Treating as install failure."
-        Write-Log "Summary: OS: $Summary_OS | Action: Install ${KB} | Result: Failed | Reboot: No"
-        exit 30
+
+        Write-Log "Likely superseded"
+
+        exit 32
     }
+
     default {
-        Write-Log "Install failed with code $($proc.ExitCode)."
-        Write-Log "Summary: OS: $Summary_OS | Action: Install ${KB} | Result: Failed | Reboot: No"
+
+        Write-Log "Install failed"
+
         exit 30
     }
+}
+
+if (!$CfgKeepMsu) {
+
+    Remove-Item $tempPath -Force
 }
