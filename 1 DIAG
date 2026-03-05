@@ -1,0 +1,556 @@
+# ============================================
+# Output:
+#   - Report: C:\Temp\NinjaKBLogs\WU_FailureReport.txt
+#
+# Exit Codes:
+#   0  = Report generated (failure found OR useful diagnostics produced)
+#   10 = No failure found in lookback window (still writes diagnostics)
+#   99 = Script error (writes error to report)
+# ============================================
+
+param(
+    [int]$LookbackDays   = 30,   # how far back to search WU failure events
+    [int]$ContextMinutes = 60,   # time window around the failure for log correlation
+    [int]$MaxLogLines    = 400,  # per section cap to keep reports readable
+    [int]$NetTimeoutSec  = 6     # timeout for each network probe
+)
+
+try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue } catch {}
+$ErrorActionPreference = "SilentlyContinue"
+
+# ---------- Paths / output ----------
+$LogDir  = "C:\Temp\NinjaKBLogs"
+if (!(Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
+$OutFile = Join-Path $LogDir "WU_FailureReport.txt"
+
+function Reset-OutFile { if (Test-Path $OutFile) { Remove-Item $OutFile -Force -ErrorAction SilentlyContinue } }
+function W { param([string]$s="") $s | Out-File -FilePath $OutFile -Append -Encoding UTF8 }
+
+function Section { param([string]$t) W ""; W ("=" * 78); W $t; W ("=" * 78) }
+
+function To-Hex {
+    param([int64]$Code)
+    $u = [uint32]$Code
+    return ("0x{0:X8}" -f $u)
+}
+
+function Describe-CommonError {
+    param([string]$Hex)
+    switch ($Hex.ToUpperInvariant()) {
+        "0X8024401C" { "WU_E_PT_HTTP_STATUS_REQUEST_TIMEOUT / Scan/connectivity issue (WSUS/proxy/firewall/DNS/TLS)" }
+        "0X80240017" { "WU_E_NOT_APPLICABLE (update not applicable / superseded / wrong build)" }
+        "0X800F081F" { "CBS_E_SOURCE_MISSING (component source missing; often .NET/FOD; needs source/repair)" }
+        "0X800F0831" { "CBS_E_STORE_CORRUPTION / missing manifest; often fixed by newer CU or repair source" }
+        "0X80070005" { "E_ACCESSDENIED (permissions / AV / servicing ACL issues)" }
+        "0X80070643" { "ERROR_INSTALL_FAILURE (common with .NET/MSI; check CBS + MSI logs)" }
+        "0X8024A105" { "WU_E_UH_NEEDANOTHERDOWNLOAD / handler issue (cache/reset often helps)" }
+        "0XC1900101" { "Feature update driver rollback (commonly drivers/storage/AV)" }
+        "0X80073701" { "ERROR_SXS_ASSEMBLY_MISSING (component store missing assemblies)" }
+        default { "" }
+    }
+}
+
+function Get-OsInfo {
+    $os  = Get-CimInstance Win32_OperatingSystem
+    $reg = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue
+    [pscustomobject]@{
+        Caption        = $os.Caption
+        BuildNumber    = $os.BuildNumber
+        DisplayVersion = $reg.DisplayVersion
+        ReleaseId      = $reg.ReleaseId
+        UBR            = $reg.UBR
+        EditionID      = $reg.EditionID
+        ProductName    = $reg.ProductName
+        InstallDate    = $os.InstallDate
+        LastBootUpTime = $os.LastBootUpTime
+    }
+}
+
+function Test-PendingReboot {
+    return (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") -or
+           (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") -or
+           (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\PendingFileRenameOperations")
+}
+
+function Get-WURegistrySummary {
+    $wuPol = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate"
+    $auPol = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU"
+    $ret = [ordered]@{}
+
+    foreach ($p in @($wuPol,$auPol)) {
+        if (Test-Path $p) {
+            $props = Get-ItemProperty $p -ErrorAction SilentlyContinue
+            foreach ($name in ($props.PSObject.Properties | Where-Object { $_.Name -notmatch "^PS" } | Select-Object -ExpandProperty Name)) {
+                $ret["$p\$name"] = $props.$name
+            }
+        }
+    }
+    return $ret
+}
+
+function Get-WinHttpProxy {
+    try {
+        $out = & netsh winhttp show proxy
+        return ($out -join "`n")
+    } catch { return "netsh winhttp show proxy failed: $($_.Exception.Message)" }
+}
+
+function Get-ProxyEnv {
+    $keys = @("HTTP_PROXY","HTTPS_PROXY","NO_PROXY")
+    $o = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $keys) {
+        $v = [Environment]::GetEnvironmentVariable($k,"Machine")
+        if ($v) { $o.Add("$k (Machine) = $v") }
+        $v2 = [Environment]::GetEnvironmentVariable($k,"User")
+        if ($v2) { $o.Add("$k (User) = $v2") }
+    }
+    if ($o.Count -eq 0) { return "No HTTP_PROXY/HTTPS_PROXY/NO_PROXY env vars set." }
+    return ($o -join "`n")
+}
+
+function Get-ServiceState {
+    param([string[]]$Names)
+    $rows = foreach ($n in $Names) {
+        try {
+            $s = Get-Service -Name $n -ErrorAction Stop
+            [pscustomobject]@{ Name=$n; Status=$s.Status; StartType=$s.StartType }
+        } catch {
+            [pscustomobject]@{ Name=$n; Status="NotFound"; StartType="-" }
+        }
+    }
+    return $rows
+}
+
+function Get-TlsProtocolConfig {
+    # Quick view into common TLS hardening failures
+    $paths = @(
+        "HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Client",
+        "HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Server",
+        "HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.0\Client",
+        "HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.0\Server"
+    )
+    $o = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $paths) {
+        if (Test-Path $p) {
+            $x = Get-ItemProperty $p -ErrorAction SilentlyContinue
+            $enabled = $x.Enabled
+            $disabledByDefault = $x.DisabledByDefault
+            $o.Add("$p : Enabled=$enabled DisabledByDefault=$disabledByDefault")
+        } else {
+            $o.Add("$p : <missing>")
+        }
+    }
+    return ($o -join "`n")
+}
+
+function Get-DnsSummary {
+    try {
+        $adapters = Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { $_.ServerAddresses -and $_.ServerAddresses.Count -gt 0 }
+
+        if (-not $adapters) { return "No DNS server addresses returned." }
+
+        $lines = foreach ($a in $adapters) {
+            "{0} ({1}) -> {2}" -f $a.InterfaceAlias, $a.InterfaceIndex, ($a.ServerAddresses -join ", ")
+        }
+        return ($lines -join "`n")
+    } catch { return "DNS query failed: $($_.Exception.Message)" }
+}
+
+function Test-Tcp {
+    param([string]$Host,[int]$Port,[int]$TimeoutSec)
+
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $iar = $client.BeginConnect($Host,$Port,$null,$null)
+        $ok = $iar.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($TimeoutSec), $false)
+        if (-not $ok) { $client.Close(); return "FAIL (timeout)" }
+        $client.EndConnect($iar) | Out-Null
+        $client.Close()
+        return "OK"
+    } catch {
+        return "FAIL ($($_.Exception.Message))"
+    }
+}
+
+function Test-HttpsHead {
+    param([string]$Url,[int]$TimeoutSec)
+
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Method = "HEAD"
+        $req.Timeout = $TimeoutSec * 1000
+        $req.AllowAutoRedirect = $true
+        $resp = $req.GetResponse()
+        $code = [int]$resp.StatusCode
+        $resp.Close()
+        return "OK (HTTP $code)"
+    } catch {
+        # include WebException status if present
+        $we = $_.Exception
+        if ($we -is [System.Net.WebException]) {
+            return "FAIL ($($we.Status))"
+        }
+        return "FAIL ($($_.Exception.Message))"
+    }
+}
+
+function Find-LatestWUFailure {
+    param([datetime]$Since)
+
+    $logName = "Microsoft-Windows-WindowsUpdateClient/Operational"
+    $filter = @{
+        LogName   = $logName
+        Id        = 20, 25, 31, 34, 35, 41
+        StartTime = $Since
+    }
+
+    $events = Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue
+    if (-not $events) { return $null }
+
+    $ordered = $events | Sort-Object TimeCreated -Descending
+
+    # Prefer install failures (20). If none, take latest among failure-ish IDs.
+    $e = $ordered | Where-Object { $_.Id -eq 20 } | Select-Object -First 1
+    if (-not $e) { $e = $ordered | Select-Object -First 1 }
+    if (-not $e) { return $null }
+
+    $msg = $e.Message
+
+    $title = ""
+    $kb    = ""
+    $code  = ""
+
+    if ($msg -match "Title:\s*(.+)$") { $title = $matches[1].Trim() }
+    if ($msg -match "(KB\d{6,8})")    { $kb = $matches[1].Trim() }
+    if ($msg -match "(0x[0-9A-Fa-f]{8})") { $code = $matches[1].ToUpperInvariant() }
+
+    [pscustomobject]@{
+        TimeCreated = $e.TimeCreated
+        EventId     = $e.Id
+        Provider    = $e.ProviderName
+        Title       = $title
+        KB          = $kb
+        ErrorHex    = $code
+        Message     = $msg
+    }
+}
+
+function LooksLikeFeatureUpdate {
+    param([string]$Title, [string]$ErrorHex, [string]$Message)
+    if ($Title -match "(?i)feature update|upgrade|Windows 11, version|in-place") { return $true }
+    if ($Message -match "(?i)feature update|upgrade|setup|panther") { return $true }
+    if ($ErrorHex -match "(?i)0XC1900101|0X8007001F|0X8007042B|0X800704C7") { return $true }
+    return $false
+}
+
+function Get-LatestCbsPersist {
+    $dir = "C:\Windows\Logs\CBS"
+    if (!(Test-Path $dir)) { return $null }
+    $f = Get-ChildItem $dir -Filter "CbsPersist_*.log" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+    if ($f) { return $f.FullName }
+    return $null
+}
+
+function Get-LogSnippetByTime {
+    param(
+        [string]$Path,
+        [datetime]$CenterTime,
+        [int]$Minutes,
+        [int]$MaxLines
+    )
+
+    if (-not (Test-Path $Path)) { return @("Log not found: $Path") }
+
+    $start = $CenterTime.AddMinutes(-$Minutes)
+    $end   = $CenterTime.AddMinutes($Minutes)
+
+    # Pull a larger tail to increase chance of hitting the window
+    $tail = Get-Content $Path -Tail ([Math]::Max($MaxLines * 6, 800)) -ErrorAction SilentlyContinue
+    if (-not $tail) { return @("Log empty/unreadable: $Path") }
+
+    $hits = New-Object System.Collections.Generic.List[string]
+
+    foreach ($line in $tail) {
+        # CBS/DISM often begin with "yyyy-MM-dd HH:mm:ss"
+        if ($line.Length -ge 19) {
+            $ts = $line.Substring(0,19)
+            $t = [datetime]::MinValue
+
+            if ([datetime]::TryParseExact(
+                    $ts,
+                    "yyyy-MM-dd HH:mm:ss",
+                    [Globalization.CultureInfo]::InvariantCulture,
+                    [Globalization.DateTimeStyles]::AssumeLocal,
+                    [ref]$t
+                )) {
+                if ($t -ge $start -and $t -le $end) {
+                    $hits.Add($line)
+                    if ($hits.Count -ge $MaxLines) { break }
+                }
+                continue
+            }
+        }
+
+        # If no parseable timestamp, include only error-ish lines (limited)
+        if ($line -match "(?i)\b(error|failed|failure|0x[0-9A-F]{8}|cbs_e|wu_|exception|HRESULT)\b") {
+            $hits.Add($line)
+            if ($hits.Count -ge $MaxLines) { break }
+        }
+    }
+
+    if ($hits.Count -eq 0) {
+        return @("No matching lines found in the selected window (or timestamps not present in tailed region).")
+    }
+    return $hits
+}
+
+function Get-WUOperationalSummary {
+    param([datetime]$Since,[int]$Max=30)
+    $logName = "Microsoft-Windows-WindowsUpdateClient/Operational"
+    try {
+        $ev = Get-WinEvent -FilterHashtable @{LogName=$logName; StartTime=$Since} -ErrorAction SilentlyContinue |
+            Sort-Object TimeCreated -Descending |
+            Select-Object -First $Max
+        if (-not $ev) { return @("No recent events from $logName") }
+
+        $lines = foreach ($e in $ev) {
+            "{0:u} | ID {1} | {2}" -f $e.TimeCreated, $e.Id, ($e.Message -split "`r?`n" | Select-Object -First 1)
+        }
+        return $lines
+    } catch { return @("WU operational event read failed: $($_.Exception.Message)") }
+}
+
+function Get-WindowsUpdateSettingsSummary {
+    # Useful flags that break scanning
+    $o = New-Object System.Collections.Generic.List[string]
+    try {
+        $au = New-Object -ComObject Microsoft.Update.AutoUpdate
+        $s  = $au.Settings
+        $o.Add("AutoUpdate NotificationLevel: $($s.NotificationLevel)")
+        $o.Add("AutoUpdate IncludeRecommendedUpdates: $($s.IncludeRecommendedUpdates)")
+        $o.Add("AutoUpdate ScheduledInstallationDay: $($s.ScheduledInstallationDay)")
+        $o.Add("AutoUpdate ScheduledInstallationTime: $($s.ScheduledInstallationTime)")
+    } catch {
+        $o.Add("Microsoft.Update.AutoUpdate COM not accessible: $($_.Exception.Message)")
+    }
+    return ($o -join "`n")
+}
+
+function Get-InstalledCUsQuick {
+    # quick view of installed rollups
+    try {
+        $out = & dism.exe /online /Get-Packages /Format:Table 2>$null
+        $roll = $out | Select-String -Pattern "RollupFix" -SimpleMatch | Select-Object -First 15
+        if (-not $roll) { return @("No RollupFix entries found.") }
+        return ($roll | ForEach-Object { $_.Line.Trim() })
+    } catch { return @("DISM /Get-Packages failed: $($_.Exception.Message)") }
+}
+
+# =========================
+# MAIN
+# =========================
+try {
+    Reset-OutFile
+
+    $since = (Get-Date).AddDays(-[math]::Abs($LookbackDays))
+    $os = Get-OsInfo
+
+    W "=== Windows Update Failure Investigator ==="
+    W ("Generated: {0:u}" -f (Get-Date))
+    W ("OS: {0} | Build {1} | DisplayVersion={2} | ReleaseId={3} | UBR={4} | Edition={5}" -f `
+        $os.Caption, $os.BuildNumber, $os.DisplayVersion, $os.ReleaseId, $os.UBR, $os.EditionID)
+    W ("InstallDate: {0:u} | LastBoot: {1:u}" -f $os.InstallDate, $os.LastBootUpTime)
+    W ("PendingReboot: {0}" -f (Test-PendingReboot))
+    W ("LookbackDays={0} ContextMinutes={1} MaxLogLines={2} NetTimeoutSec={3}" -f $LookbackDays, $ContextMinutes, $MaxLogLines, $NetTimeoutSec)
+
+    # ---------- Core environment diagnostics ----------
+    Section "Environment / Policy / Services"
+    W "Windows Update policy registry (HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate*):"
+    $pol = Get-WURegistrySummary
+    if ($pol.Count -eq 0) { W "  <no policy keys found>" }
+    else {
+        foreach ($k in $pol.Keys) { W ("  {0} = {1}" -f $k, $pol[$k]) }
+    }
+
+    W ""
+    W "WinHTTP proxy:"
+    W (Get-WinHttpProxy)
+
+    W ""
+    W "Proxy-related environment variables:"
+    W (Get-ProxyEnv)
+
+    W ""
+    W "Services:"
+    $svc = Get-ServiceState -Names @("wuauserv","BITS","UsoSvc","CryptSvc","TrustedInstaller","WaaSMedicSvc","DoSvc")
+    $svc | ForEach-Object { W ("  {0,-16} Status={1,-10} StartType={2}" -f $_.Name, $_.Status, $_.StartType) }
+
+    W ""
+    W "TLS protocol registry (quick view):"
+    W (Get-TlsProtocolConfig)
+
+    W ""
+    W "DNS servers (IPv4):"
+    W (Get-DnsSummary)
+
+    W ""
+    W "Installed Cumulative Update / RollupFix (top):"
+    Get-InstalledCUsQuick | ForEach-Object { W ("  {0}" -f $_) }
+
+    # ---------- Recent WU operational events ----------
+    Section "Recent WindowsUpdateClient Operational Events (Most Recent First)"
+    Get-WUOperationalSummary -Since $since -Max 40 | ForEach-Object { W $_ }
+
+    # ---------- Find most recent failure ----------
+    Section "Most Recent Failure (WindowsUpdateClient Operational)"
+    $fail = Find-LatestWUFailure -Since $since
+
+    $exitCode = 0
+    if (-not $fail) {
+        W "No failure event found in lookback window."
+        W "Tip: Ensure 'Microsoft-Windows-WindowsUpdateClient/Operational' log is enabled."
+        $exitCode = 10
+    } else {
+        $hex = $fail.ErrorHex
+        $friendly = if ($hex) { Describe-CommonError -Hex $hex } else { "" }
+
+        W ("Time:     {0:u}" -f $fail.TimeCreated)
+        W ("EventId:  {0}" -f $fail.EventId)
+        W ("Title:    {0}" -f (if ($fail.Title) { $fail.Title } else { "<unknown>" }))
+        W ("KB:       {0}" -f (if ($fail.KB) { $fail.KB } else { "<unknown>" }))
+        W ("ErrorHex: {0}" -f (if ($hex) { $hex } else { "<unknown>" }))
+        if ($friendly) { W ("Meaning:  {0}" -f $friendly) }
+
+        W ""
+        W "--- Event Message (first 80 lines) ---"
+        ($fail.Message -split "`r?`n" | Select-Object -First 80) | ForEach-Object { W $_ }
+
+        # ---------- Network probes (very useful for 0x80244xxx) ----------
+        Section "Network / Reachability Probes (best-effort)"
+        $wuPol = Get-ItemProperty "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" -ErrorAction SilentlyContinue
+        $wsus = $wuPol.WUServer
+        $wsusStatus = $wuPol.WUStatusServer
+
+        if ($wsus) {
+            W "WSUS appears configured via policy:"
+            W ("  WUServer:      {0}" -f $wsus)
+            W ("  WUStatusServer:{0}" -f $wsusStatus)
+            try {
+                $uri = [uri]$wsus
+                $host = $uri.Host
+                $port = if ($uri.Port -gt 0) { $uri.Port } else { 8530 }
+                W ("TCP test {0}:{1} -> {2}" -f $host, $port, (Test-Tcp -Host $host -Port $port -TimeoutSec $NetTimeoutSec))
+                # Also test the common alternate port
+                $alt = if ($port -eq 8530) { 8531 } else { 8530 }
+                W ("TCP test {0}:{1} -> {2}" -f $host, $alt, (Test-Tcp -Host $host -Port $alt -TimeoutSec $NetTimeoutSec))
+                # WSUS self-test (HEAD to a common path) - may or may not exist
+                $testUrl = "{0}://{1}:{2}/Selfupdate/wuident.cab" -f $uri.Scheme, $host, $port
+                W ("HTTP HEAD {0} -> {1}" -f $testUrl, (Test-HttpsHead -Url $testUrl -TimeoutSec $NetTimeoutSec))
+            } catch {
+                W ("WSUS URI parse/test failed: {0}" -f $_.Exception.Message)
+            }
+        } else {
+            W "No WSUS policy detected. Testing public Windows Update endpoints:"
+            # Lightweight HEAD probes (no big downloads)
+            $targets = @(
+                "https://www.microsoft.com",
+                "https://download.windowsupdate.com",
+                "https://catalog.sf.dl.delivery.mp.microsoft.com"
+            )
+            foreach ($t in $targets) {
+                W ("HTTP HEAD {0} -> {1}" -f $t, (Test-HttpsHead -Url $t -TimeoutSec $NetTimeoutSec))
+            }
+            # TCP probes
+            W ("TCP test download.windowsupdate.com:443 -> {0}" -f (Test-Tcp -Host "download.windowsupdate.com" -Port 443 -TimeoutSec $NetTimeoutSec))
+            W ("TCP test catalog.sf.dl.delivery.mp.microsoft.com:443 -> {0}" -f (Test-Tcp -Host "catalog.sf.dl.delivery.mp.microsoft.com" -Port 443 -TimeoutSec $NetTimeoutSec))
+        }
+
+        # ---------- Correlate servicing logs around failure ----------
+        $center = $fail.TimeCreated
+
+        Section "CBS.log Snippet (around failure)"
+        $cbs = "C:\Windows\Logs\CBS\CBS.log"
+        Get-LogSnippetByTime -Path $cbs -CenterTime $center -Minutes $ContextMinutes -MaxLines $MaxLogLines | ForEach-Object { W $_ }
+
+        $persist = Get-LatestCbsPersist
+        if ($persist) {
+            Section "Latest CbsPersist Snippet (around failure)"
+            W ("File: {0}" -f $persist)
+            Get-LogSnippetByTime -Path $persist -CenterTime $center -Minutes ($ContextMinutes * 4) -MaxLines $MaxLogLines | ForEach-Object { W $_ }
+        }
+
+        Section "DISM.log Snippet (around failure)"
+        $dism = "C:\Windows\Logs\DISM\dism.log"
+        Get-LogSnippetByTime -Path $dism -CenterTime $center -Minutes ($ContextMinutes * 4) -MaxLines $MaxLogLines | ForEach-Object { W $_ }
+
+        # ---------- Feature update correlation ----------
+        $isFeature = LooksLikeFeatureUpdate -Title $fail.Title -ErrorHex $fail.ErrorHex -Message $fail.Message
+        if ($isFeature) {
+            Section "Feature Update / Setup Logs (Panther) (around failure)"
+            $setupAct = "C:\$WINDOWS.~BT\Sources\Panther\setupact.log"
+            $setupErr = "C:\$WINDOWS.~BT\Sources\Panther\setuperr.log"
+            W "setupact.log:"
+            Get-LogSnippetByTime -Path $setupAct -CenterTime $center -Minutes ($ContextMinutes * 12) -MaxLines $MaxLogLines | ForEach-Object { W $_ }
+            W ""
+            W "setuperr.log:"
+            Get-LogSnippetByTime -Path $setupErr -CenterTime $center -Minutes ($ContextMinutes * 12) -MaxLines $MaxLogLines | ForEach-Object { W $_ }
+        }
+
+        # ---------- Practical “most likely” diagnosis ----------
+        Section "Quick Triage - Likely Root Cause & Next Actions"
+        if ($fail.ErrorHex) {
+            switch ($fail.ErrorHex.ToUpperInvariant()) {
+                "0X8024401C" {
+                    W "This is almost always a SCAN/CONNECTIVITY problem (not corruption)."
+                    W "Most common causes:"
+                    W " - WSUS host unreachable / wrong URL / ports blocked"
+                    W " - WinHTTP proxy missing/wrong (SYSTEM context uses WinHTTP)"
+                    W " - Firewall/TLS inspection blocking Microsoft endpoints"
+                    W " - DNS issues or captive portal"
+                    W "Next actions:"
+                    W " 1) Confirm WSUS policy (see Policy section above). If WSUS set, test access/ports."
+                    W " 2) Check WinHTTP proxy: 'netsh winhttp show proxy' and fix as required."
+                    W " 3) If no WSUS: verify HTTPS reachability results above; check firewall/proxy rules."
+                }
+                "0X80240017" {
+                    W "Update not applicable: usually wrong build/branch OR update already superseded."
+                    W "Confirm OS build and install the correct CU for that build."
+                }
+                "0X800F081F" {
+                    W "Component source missing. Often requires repair source (FoD/.NET) or a newer CU/SSU."
+                    W "Consider: DISM /RestoreHealth with a matching source, or install latest CU for your build."
+                }
+                default {
+                    $meaning = Describe-CommonError -Hex $fail.ErrorHex
+                    if ($meaning) { W ("Meaning hint: {0}" -f $meaning) }
+                    W "Use CBS/DISM snippets above to identify the exact package/component that failed."
+                }
+            }
+        } else {
+            W "No error hex parsed from the event message; rely on CBS/DISM snippets and event text."
+        }
+    }
+
+    Section "Windows Update Settings (COM) (best-effort)"
+    W (Get-WindowsUpdateSettingsSummary)
+
+    W ""
+    W ("Report saved to: {0}" -f $OutFile)
+
+    Write-Output "WU Failure report: $OutFile"
+    exit $exitCode
+}
+catch {
+    try {
+        Reset-OutFile
+        W "FATAL ERROR"
+        W ("Message: {0}" -f $_.Exception.Message)
+        W ("Stack:   {0}" -f $_.ScriptStackTrace)
+        W ("Report saved to: {0}" -f $OutFile)
+    } catch {}
+    Write-Output "Error generating report. See: $OutFile"
+    exit 99
+}
