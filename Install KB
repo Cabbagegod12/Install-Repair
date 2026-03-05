@@ -15,11 +15,14 @@
 # ============================================
 
 # ============== CONFIG (EDIT THESE) ==============
-$KB        = "KB5077181"
-$URL       = "https://download.windowsupdate.com/...../Windows11.0-KB5077181-x64.msu"
-$LocalRepo = "C:\KBRepo"     # folder where local .msu files are stored
-$MaxMinutes = 45
-$KeepMsu    = $true
+$KB            = "KB5077181"
+
+# Choose ONE of these:
+$LocalMsuPath  = "C:\KBRepo\Windows11.0-KB5077181-x64.msu"   # preferred if you have it
+$URL           = ""                                          # leave blank if using LocalMsuPath
+
+$MaxMinutes    = 45
+$KeepMsu       = $true
 # ================================================
 
 try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue } catch {}
