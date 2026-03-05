@@ -30,6 +30,12 @@ $CfgKeepMsu    = $true   # keep staged copy in C:\Temp after run
 try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue } catch {}
 $ErrorActionPreference = "SilentlyContinue"
 
+$roll = Get-LatestInstalledRollupFixVersion
+if ($roll) {
+    Write-Log "INFO: Latest RollupFix installed: $roll"
+    # If you have a policy like "don't attempt older KBs", you can exit 32 here.
+}
+
 # ---------- Logging ----------
 $LogDir = "C:\Temp\NinjaKBLogs"
 if (!(Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
