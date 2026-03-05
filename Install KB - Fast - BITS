@@ -1,3 +1,9 @@
+# ============================================
+# NINJA KB INSTALL SCRIPT
+# Download via BITS (primary) with curl fallback
+# Log: C:\Temp\NinjaKBLogs\InstallOnly.log
+# ============================================
+
 # ================= CONFIG =================
 $CfgKB = "KB5077181"
 
