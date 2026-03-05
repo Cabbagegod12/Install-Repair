@@ -17,8 +17,9 @@
 # ============== CONFIG (EDIT THESE) ==============
 $KB        = "KB5077181"
 $URL       = "https://download.windowsupdate.com/...../Windows11.0-KB5077181-x64.msu"
+$LocalRepo = "C:\KBRepo"     # folder where local .msu files are stored
 $MaxMinutes = 45
-$KeepMsu    = $true   # set to $false to delete the .msu after install
+$KeepMsu    = $true
 # ================================================
 
 try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue } catch {}
