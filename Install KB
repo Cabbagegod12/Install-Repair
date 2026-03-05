@@ -14,16 +14,47 @@
 #   99 = Missing config / Other error
 # ============================================
 
-# ============== CONFIG (EDIT THESE) ==============
-$KB            = "KB5077181"
+# ================== CONFIG (EDIT THESE) ==================
+$CfgKB          = "KB5077181"
 
-# Choose ONE of these:
-$LocalMsuPath  = "C:\KBRepo\Windows11.0-KB5077181-x64.msu"   # preferred if you have it
-$URL           = ""                                          # leave blank if using LocalMsuPath
+# Choose ONE:
+$CfgLocalMsu    = "C:\KBRepo\Windows11.0-KB5077181-x64.msu"  # preferred if you have it
+$CfgSourceUrl   = ""                                        # leave blank if using local file
 
-$MaxMinutes    = 45
-$KeepMsu       = $true
-# ================================================
+$CfgMaxMinutes  = 45
+$CfgKeepMsu     = $true
+# =========================================================
+
+
+# ---- Minimal logger (so config issues still write somewhere) ----
+$LogDir = "C:\Temp\NinjaKBLogs"
+if (!(Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
+$Log = Join-Path $LogDir "InstallOnly.log"
+function Write-Log { param([string]$msg)
+  "$((Get-Date -Format "yyyy-MM-dd HH:mm:ss"))`t$msg" | Out-File -FilePath $Log -Append -Encoding UTF8
+}
+
+Write-Log "=== Script started ==="
+Write-Log "DEBUG CONFIG RAW: CfgKB='$CfgKB' CfgLocalMsu='$CfgLocalMsu' CfgSourceUrl='$CfgSourceUrl'"
+
+# ---- Validate config (no Read-Host, no params) ----
+if ([string]::IsNullOrWhiteSpace($CfgKB)) {
+  Write-Log "ERROR: CfgKB is blank. Edit CONFIG block."
+  exit 99
+}
+
+$KB = $CfgKB
+if ($KB -notmatch "^KB") { $KB = "KB$KB" }
+
+$HasLocal = -not [string]::IsNullOrWhiteSpace($CfgLocalMsu)
+$HasUrl   = -not [string]::IsNullOrWhiteSpace($CfgSourceUrl)
+
+if (-not $HasLocal -and -not $HasUrl) {
+  Write-Log "ERROR: Provide CfgLocalMsu OR CfgSourceUrl in CONFIG block."
+  exit 99
+}
+
+Write-Log "DEBUG CONFIG EFFECTIVE: KB='$KB' HasLocal='$HasLocal' HasUrl='$HasUrl'"
 
 try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue } catch {}
 $ErrorActionPreference = "SilentlyContinue"
