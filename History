@@ -1,0 +1,2 @@
+Get-WinEvent -LogName Microsoft-Windows-WindowsUpdateClient/Operational -MaxEvents 30 |
+Select TimeCreated,Id,Message
