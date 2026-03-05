@@ -65,7 +65,6 @@ function Get-OsInfo {
         LastBootUpTime = $os.LastBootUpTime
     }
 }
-
 function Test-PendingReboot {
     return (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") -or
            (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") -or
