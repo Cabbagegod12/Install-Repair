@@ -1,4 +1,30 @@
+# Windows 11 Upgrade from ISO
+# Run as Administrator
 
-PS C:\WINDOWS\system32> $drive = ($mount | Get-Volume).DriveLetter
-PS C:\WINDOWS\system32> Start-Process "$drive`:\setup.exe" -ArgumentList "/auto upgrade /quiet /noreboot /dynamicupdate
-enable" -Wait
+try {
+
+    Write-Output ''
+    Write-Output 'Starting Windows 11 upgrade...'
+    Write-Output "  Started : $(Get-Date -Format 'HH:mm:ss')"
+    Write-Output '  Please wait - this will take 10-30 minutes...'
+
+    $proc = Start-Process -FilePath 'G:\setup.exe' `
+                          -ArgumentList '/auto upgrade /quiet /noreboot /dynamicupdate disable /eula accept' `
+                          -Wait -PassThru
+
+    Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss')"
+    Write-Output "  Exit code: $($proc.ExitCode)"
+
+    switch ($proc.ExitCode) {
+        0           { Write-Output 'Upgrade completed successfully.' }
+        -1047526896 { Write-Output 'Upgrade completed - reboot required.' }
+        default     { Write-Output "Check C:\Windows\Logs\SetupDiag\SetupDiagResults.xml for details." }
+    }
+
+} catch {
+    Write-Warning "Error: $_"
+
+} finally {
+    Write-Output ''
+    Read-Host 'Press Enter to exit'
+}
