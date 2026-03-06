@@ -1,3 +1,20 @@
+# LIVE LOG
+#
+while ($true) {
+    $log = Get-Content "C:\`$WINDOWS.~BT\Sources\Panther\setupact.log" -ErrorAction SilentlyContinue
+    $progress = $log | Where-Object { $_ -match "Overall progress" } | Select-Object -Last 1
+    $phase = $log | Where-Object { $_ -match "Setup SubPhase|ExecuteInstallMode|Executing" } | Select-Object -Last 1
+    Clear-Host
+    Write-Output "$(Get-Date -Format 'HH:mm:ss')"
+    Write-Output $progress
+    Write-Output $phase
+    Start-Sleep -Seconds 5
+}
+
+
+
+
+
 Get-Process | Where-Object { $_.Name -match "setup|SetupHost|SetupPrep" } | Format-Table Name, Id, CPU -AutoSize
 #
 # Check init
