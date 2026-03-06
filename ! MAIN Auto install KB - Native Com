@@ -37,6 +37,132 @@ function Get-FriendlySize {
     return "$([math]::Round($Bytes / 1MB, 1)) MB"
 }
 
+function Run-Dism {
+    param([string]$CabPath)
+    Write-Output "  Installing: $([System.IO.Path]::GetFileName($CabPath))"
+    Write-Output "  Started : $(Get-Date -Format 'HH:mm:ss')"
+    Write-Log "DISM installing: $CabPath"
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $proc = Start-Process -FilePath 'dism.exe' `
+                          -ArgumentList "/Online /Add-Package /PackagePath:`"$CabPath`" /Quiet /NoRestart" `
+                          -Wait -PassThru
+    $sw.Stop()
+    Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss') (took $([math]::Round($sw.Elapsed.TotalSeconds))s) - Exit code: $($proc.ExitCode)"
+    Write-Log "DISM exit code: $($proc.ExitCode)"
+    return $proc.ExitCode
+}
+
+function Install-FromCache {
+    param([string]$KBLabel)
+    $cache = 'C:\Windows\SoftwareDistribution\Download'
+    Write-Output ''
+    Write-Output "Scanning cache for downloaded files..."
+    Write-Log 'Scanning Windows Update cache...'
+
+    # Find the most recently modified folder in the cache
+    $folder = Get-ChildItem -Path $cache -Directory -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTime -Descending |
+              Select-Object -First 1
+
+    if (-not $folder) {
+        Write-Log 'Cache folder is empty.' 'ERROR'
+        return $false
+    }
+
+    Write-Log "Cache folder: $($folder.FullName)"
+
+    # Check for .msu first
+    $msu = Get-ChildItem -Path $folder.FullName -Filter '*.msu' -ErrorAction SilentlyContinue |
+           Sort-Object LastWriteTime -Descending | Select-Object -First 1
+
+    # Check for .cab files
+    $cabs = Get-ChildItem -Path $folder.FullName -Filter '*.cab' -ErrorAction SilentlyContinue |
+            Sort-Object Name
+
+    if ($msu) {
+        # --- MSU install ---
+        Write-Log "Found MSU: $($msu.FullName)"
+        Write-Output "  Found MSU: $($msu.Name) ($([math]::Round($msu.Length / 1MB, 1)) MB)"
+        Write-Output "  Started : $(Get-Date -Format 'HH:mm:ss')"
+        Write-Output '  Please wait - this window will update when complete...'
+        Write-Log "Installing MSU: $($msu.FullName)"
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $proc = Start-Process -FilePath 'wusa.exe' `
+                              -ArgumentList "`"$($msu.FullName)`" /quiet /norestart" `
+                              -Wait -PassThru
+        $sw.Stop()
+        Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss') (took $([math]::Round($sw.Elapsed.TotalSeconds))s)"
+        switch ($proc.ExitCode) {
+            0       { Write-Log "$KBLabel installed successfully." }
+            3010    { Write-Log "$KBLabel installed - reboot required." 'WARN' }
+            2359302 { Write-Log "$KBLabel is already installed." 'WARN' }
+            default { Write-Log "wusa.exe exited with code $($proc.ExitCode)" 'ERROR' }
+        }
+        return $true
+
+    } elseif ($cabs.Count -gt 0) {
+        # --- CAB install ---
+        Write-Log "Found $($cabs.Count) CAB file(s) in cache."
+        Write-Output ''
+        Write-Output "  Found $($cabs.Count) CAB file(s) - installing with DISM..."
+        Write-Output ''
+
+        # Install SSU first if present
+        $ssu = $cabs | Where-Object { $_.Name -like 'SSU-*.cab' } | Select-Object -First 1
+        if ($ssu) {
+            Write-Output "Step 1 of 2: Installing Servicing Stack Update (SSU)..."
+            $code = Run-Dism $ssu.FullName
+            if ($code -ne 0 -and $code -ne 3010) {
+                Write-Log "SSU install failed with code $code - check C:\Windows\Logs\DISM\dism.log" 'ERROR'
+            }
+            Write-Output ''
+        }
+
+        # Install main KB cab (skip SSU, metadata, aggregated cabs)
+        $mainCabs = $cabs | Where-Object {
+            $_.Name -notlike 'SSU-*.cab' -and
+            $_.Name -notlike '*AggregatedMetadata*' -and
+            $_.Name -notlike 'DesktopDeployment*' -and
+            $_.Name -like "*$($KBLabel.Replace('KB',''))*"
+        }
+
+        if (-not $mainCabs) {
+            # Fallback - just grab the largest cab which is likely the main package
+            $mainCabs = $cabs | Where-Object {
+                $_.Name -notlike 'SSU-*.cab' -and
+                $_.Name -notlike '*AggregatedMetadata*' -and
+                $_.Name -notlike 'DesktopDeployment*'
+            } | Sort-Object Length -Descending | Select-Object -First 1
+            Write-Log "No KB-specific cab found - using largest cab: $($mainCabs.Name)" 'WARN'
+        }
+
+        $step = if ($ssu) { 2 } else { 1 }
+        foreach ($cab in $mainCabs) {
+            Write-Output "Step $step of $(if ($ssu) { 2 } else { $mainCabs.Count }): Installing $($cab.Name)..."
+            $code = Run-Dism $cab.FullName
+            Write-Output ''
+            switch ($code) {
+                0    { Write-Log "$($cab.Name) installed successfully." }
+                3010 { Write-Log "$($cab.Name) installed - reboot required." 'WARN' }
+                default { Write-Log "DISM failed for $($cab.Name) with code $code - check C:\Windows\Logs\DISM\dism.log" 'ERROR' }
+            }
+            $step++
+        }
+        return $true
+
+    } else {
+        Write-Log 'No installable files found in cache.' 'ERROR'
+        Write-Output ''
+        Write-Output '  No .msu or .cab files found. Files in cache folder:'
+        Write-Output ''
+        Get-ChildItem -Path $folder.FullName -ErrorAction SilentlyContinue |
+            Where-Object { -not $_.PSIsContainer } |
+            ForEach-Object { Write-Output "    $($_.Name)  ($([math]::Round($_.Length / 1MB, 1)) MB)" }
+        return $false
+    }
+}
+
+# --- Main ---
 try {
 
     if (-not $KB) {
@@ -149,6 +275,9 @@ try {
             if ($match.MsrcSeverity) {
                 Write-Output "  Severity: $($match.MsrcSeverity)"
             }
+            if ($match.EulaAccepted -eq $false) {
+                Write-Output '  EULA    : Requires acceptance (will be accepted automatically)'
+            }
             Write-Output ''
 
             Write-Log "Selected: $($match.Title) ($sizeStr)"
@@ -157,6 +286,13 @@ try {
             if ($confirm -ne 'Y') {
                 Write-Log 'User aborted.' 'WARN'
             } else {
+
+                # Accept EULA if required
+                if ($match.EulaAccepted -eq $false) {
+                    Write-Output '  Accepting license terms...'
+                    $match.AcceptEula()
+                    Write-Log 'EULA accepted.'
+                }
 
                 $updateColl = New-Object -ComObject Microsoft.Update.UpdateColl
                 $updateColl.Add($match) | Out-Null
@@ -197,25 +333,26 @@ try {
                 if ($downloadOk) {
                     Write-Output ''
                     Write-Output "Installing $KBLabel"
-                    Write-Output "  Started : $(Get-Date -Format 'HH:mm:ss')"
-                    Write-Output '  Please wait - this window will update when complete...'
-                    Write-Log "Installing $KBLabel..."
+                    Write-Log "Attempting COM installer for $KBLabel..."
 
                     $sw.Restart()
+                    $comInstallOk = $false
                     try {
                         $installer         = $session.CreateUpdateInstaller()
                         $installer.Updates = $updateColl
+                        Write-Output "  Started : $(Get-Date -Format 'HH:mm:ss')"
+                        Write-Output '  Please wait - this window will update when complete...'
                         $instResult        = $installer.Install()
                         $sw.Stop()
 
                         Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss') (took $([math]::Round($sw.Elapsed.TotalSeconds))s)"
 
                         switch ($instResult.ResultCode) {
-                            2 { Write-Log "$KBLabel installed successfully." }
-                            3 { Write-Log "$KBLabel installed with errors."  'WARN'  }
-                            4 { Write-Log "$KBLabel installation failed."    'ERROR' }
-                            5 { Write-Log "$KBLabel installation aborted."   'WARN'  }
-                            default { Write-Log "$KBLabel result code: $($instResult.ResultCode)" }
+                            2 { Write-Log "$KBLabel installed successfully via COM."; $comInstallOk = $true }
+                            3 { Write-Log "$KBLabel installed with errors via COM." 'WARN'; $comInstallOk = $true }
+                            4 { Write-Log "$KBLabel COM installation failed - will try cache installer." 'WARN' }
+                            5 { Write-Log "$KBLabel COM installation aborted - will try cache installer." 'WARN' }
+                            default { Write-Log "$KBLabel COM result code: $($instResult.ResultCode) - will try cache installer." 'WARN' }
                         }
 
                         if ($instResult.RebootRequired) {
@@ -224,7 +361,14 @@ try {
 
                     } catch {
                         $sw.Stop()
-                        Write-Log "$KBLabel install failed: $_" 'ERROR'
+                        Write-Log "$KBLabel COM install failed: $_ - falling back to cache installer." 'WARN'
+                    }
+
+                    # --- Fallback to cache installer if COM failed ---
+                    if (-not $comInstallOk) {
+                        Write-Output ''
+                        Write-Output 'COM installer did not complete - checking cache for direct install...'
+                        Install-FromCache $KBLabel
                     }
                 }
             }
