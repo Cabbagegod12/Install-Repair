@@ -84,8 +84,8 @@ $result.Updates | ForEach-Object {
 Write-Output "`n──────────────── Summary ────────────────"
 Write-Output "Installed : $($installed.Count)  → $($installed -join ', ')"
 Write-Output "Failed    : $($failed.Count)    → $($failed -join ', ')"
+Write-Output "`nRestart manually when ready to apply updates."
 
-if ($installed.Count -gt 0) {
-    $reboot = Read-Host "`nRestart now to apply updates? (Y/N)"
-    if ($reboot -eq 'Y') { Restart-Computer -Force }
-}
+# ── Keep window open ───────────────────────────
+Write-Output "`nPress any key to exit..."
+$null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
