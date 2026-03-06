@@ -1,1 +1,4 @@
-Start-Process "$drive\setup.exe" -ArgumentList "/auto upgrade /quiet /noreboot /dynamicupdate enable" -Wait
+
+PS C:\WINDOWS\system32> $drive = ($mount | Get-Volume).DriveLetter
+PS C:\WINDOWS\system32> Start-Process "$drive`:\setup.exe" -ArgumentList "/auto upgrade /quiet /noreboot /dynamicupdate
+enable" -Wait
