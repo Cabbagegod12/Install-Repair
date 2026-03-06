@@ -14,3 +14,9 @@ Write-Output "Setup folder found - running!"
 #
 #
 Get-Content "C:\$WINDOWS.~BT\Sources\Panther\setupact.log" -Tail 20 -Wait
+#
+#
+LOGS
+#
+#
+Get-Content "C:\$WINDOWS.~BT\Sources\Panther\setupact.log" -Tail 30 -ErrorAction SilentlyContinue
