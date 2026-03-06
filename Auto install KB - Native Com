@@ -3,108 +3,228 @@
 #  Run as Administrator
 # ─────────────────────────────────────────────
 
+# ── Logging setup ─────────────────────────────
+$LogDir  = "C:\Temp\WULogs"
+$LogFile = "$LogDir\WU_$(Get-Date -Format 'yyyy-MM-dd_HH-mm-ss').log"
+
+if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir | Out-Null }
+
+function Write-Log {
+    param(
+        [string]$Message,
+        [ValidateSet("INFO","WARN","ERROR")][string]$Level = "INFO"
+    )
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $line      = "[$timestamp] [$Level] $Message"
+    Add-Content -Path $LogFile -Value $line
+    switch ($Level) {
+        "WARN"  { Write-Warning $Message }
+        "ERROR" { Write-Warning $Message }
+        default { Write-Output  $Message }
+    }
+}
+
+function Show-Progress {
+    param(
+        [string]$Activity,
+        [string]$Status,
+        [int]$PercentComplete,
+        [int]$Id = 1
+    )
+    Write-Progress -Id $Id -Activity $Activity -Status $Status -PercentComplete $PercentComplete
+}
+
+# ── Main ───────────────────────────────────────
 try {
 
-    Write-Output "`nSearching for pending updates..."
+    Write-Log "─────────────────────────────────────────"
+    Write-Log "Windows Update session started"
+    Write-Log "Log file: $LogFile"
+
+    Show-Progress -Activity "Windows Update" -Status "Initialising..." -PercentComplete 0
+
     $session  = New-Object -ComObject Microsoft.Update.Session
     $searcher = $session.CreateUpdateSearcher()
-    $result   = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+
+    Show-Progress -Activity "Windows Update" -Status "Searching for updates..." -PercentComplete 10
+    Write-Log "Searching for pending updates..."
+
+    $result = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+
+    Write-Progress -Id 1 -Completed -Activity "Windows Update"
 
     if ($result.Updates.Count -eq 0) {
-        Write-Output "No pending updates found. System is up to date."
+        Write-Log "No pending updates found. System is up to date."
     } else {
+
+        $totalUpdates = $result.Updates.Count
+        Write-Log "Found $totalUpdates pending update(s)"
 
         # ── Summary table ──────────────────────────────
         Write-Output "`nPending Updates Found:`n"
-        $result.Updates | ForEach-Object {
-            [PSCustomObject]@{
-                KB       = if ($_.KBArticleIDs.Count -gt 0) { "KB$($_.KBArticleIDs[0])" } else { "No KB" }
-                Title    = $_.Title
-                SizeMB   = [math]::Round($_.MaxDownloadSize / 1MB, 1)
-                Severity = if ($_.MsrcSeverity) { $_.MsrcSeverity } else { "—" }
+        $updateList = @()
+        for ($i = 0; $i -lt $totalUpdates; $i++) {
+            $u = $result.Updates.Item($i)
+            $kb = if ($u.KBArticleIDs.Count -gt 0) { "KB$($u.KBArticleIDs[0])" } else { "No KB" }
+            $updateList += [PSCustomObject]@{
+                "#"      = $i + 1
+                KB       = $kb
+                Title    = $u.Title
+                SizeMB   = [math]::Round($u.MaxDownloadSize / 1MB, 1)
+                Severity = if ($u.MsrcSeverity) { $u.MsrcSeverity } else { "—" }
             }
-        } | Format-Table -AutoSize
+            Write-Log "Found: $kb — $($u.Title) ($([math]::Round($u.MaxDownloadSize / 1MB, 1)) MB) [$( if ($u.MsrcSeverity) { $u.MsrcSeverity } else { '—' })]"
+        }
+        $updateList | Format-Table -AutoSize
 
         # ── Confirm before proceeding ──────────────────
         $confirm = Read-Host "Download and install all updates? (Y/N)"
         if ($confirm -ne 'Y') {
-            Write-Output "Aborted."
+            Write-Log "User aborted." "WARN"
         } else {
 
             $installed = @()
             $failed    = @()
 
-            for ($i = 0; $i -lt $result.Updates.Count; $i++) {
+            for ($i = 0; $i -lt $totalUpdates; $i++) {
 
-                $u  = $result.Updates.Item($i)
-                $kb = if ($u.KBArticleIDs.Count -gt 0) { "KB$($u.KBArticleIDs[0])" } else { "NoKB_$i" }
-
-                # ── Build update collection (scoped outside try blocks) ──
+                $u          = $result.Updates.Item($i)
+                $kb         = if ($u.KBArticleIDs.Count -gt 0) { "KB$($u.KBArticleIDs[0])" } else { "NoKB_$i" }
                 $updateColl = New-Object -ComObject Microsoft.Update.UpdateColl
                 $updateColl.Add($u) | Out-Null
 
+                $overallPct = [math]::Round((($i) / $totalUpdates) * 100)
+
                 # ── Download ──────────────────────────────────────────────
-                Write-Output "`nDownloading $kb ($([math]::Round($u.MaxDownloadSize / 1MB, 1)) MB)..."
+                Write-Log "[$($i+1)/$totalUpdates] Downloading $kb..."
+
+                Show-Progress -Activity "Downloading Updates ($($i+1) of $totalUpdates)" `
+                              -Status "Downloading $kb ($([math]::Round($u.MaxDownloadSize / 1MB, 1)) MB)..." `
+                              -PercentComplete $overallPct `
+                              -Id 1
+
+                # Inner download progress (pulses every 500ms while BITS runs)
                 $downloadOk = $false
+                $dlJob = $null
+
                 try {
                     $downloader         = $session.CreateUpdateDownloader()
                     $downloader.Updates = $updateColl
-                    $dlResult           = $downloader.Download()
+
+                    # Run download asynchronously so we can poll progress
+                    $dlJob   = $downloader.BeginDownload($null, $null, $null)
+                    $spinner = @('|','/','-','\')
+                    $spin    = 0
+
+                    while (-not $dlJob.IsCompleted) {
+                        Start-Sleep -Milliseconds 500
+                        $spin = ($spin + 1) % 4
+
+                        try {
+                            $prog = $downloader.GetDownloadResult($dlJob)
+                        } catch {}
+
+                        Show-Progress -Activity "Downloading Updates ($($i+1) of $totalUpdates)" `
+                                      -Status "$($spinner[$spin]) Downloading $kb..." `
+                                      -PercentComplete $overallPct `
+                                      -Id 1
+                    }
+
+                    $dlResult = $downloader.EndDownload($dlJob)
 
                     if ($dlResult.ResultCode -eq 2) {
-                        Write-Output "$kb downloaded successfully."
+                        Write-Log "[$($i+1)/$totalUpdates] $kb downloaded successfully."
                         $downloadOk = $true
                     } else {
-                        Write-Warning "$kb — Download result code: $($dlResult.ResultCode)"
+                        Write-Log "[$($i+1)/$totalUpdates] $kb download result code: $($dlResult.ResultCode)" "WARN"
                         $failed += $kb
                     }
                 } catch {
-                    Write-Warning "$kb — Download failed: $_"
+                    Write-Log "[$($i+1)/$totalUpdates] $kb download failed: $_" "ERROR"
                     $failed += $kb
                 }
 
                 if (-not $downloadOk) { continue }
 
                 # ── Install ───────────────────────────────────────────────
-                Write-Output "Installing $kb..."
+                Write-Log "[$($i+1)/$totalUpdates] Installing $kb..."
+
+                Show-Progress -Activity "Installing Updates ($($i+1) of $totalUpdates)" `
+                              -Status "Installing $kb..." `
+                              -PercentComplete $overallPct `
+                              -Id 1
+
                 try {
                     $installer         = $session.CreateUpdateInstaller()
                     $installer.Updates = $updateColl
-                    $instResult        = $installer.Install()
+
+                    # Run install asynchronously so we can show a spinner
+                    $instJob = $installer.BeginInstall($null, $null, $null)
+                    $spinner = @('|','/','-','\')
+                    $spin    = 0
+
+                    while (-not $instJob.IsCompleted) {
+                        Start-Sleep -Milliseconds 500
+                        $spin = ($spin + 1) % 4
+
+                        Show-Progress -Activity "Installing Updates ($($i+1) of $totalUpdates)" `
+                                      -Status "$($spinner[$spin]) Installing $kb — please wait..." `
+                                      -PercentComplete $overallPct `
+                                      -Id 1
+                    }
+
+                    $instResult = $installer.EndInstall($instJob)
 
                     switch ($instResult.ResultCode) {
-                        2 { Write-Output "$kb installed successfully.";   $installed += $kb }
-                        3 { Write-Warning "$kb — Installed with errors."; $failed    += $kb }
-                        4 { Write-Warning "$kb — Installation failed.";   $failed    += $kb }
-                        5 { Write-Warning "$kb — Installation aborted.";  $failed    += $kb }
+                        2 {
+                            Write-Log "[$($i+1)/$totalUpdates] $kb installed successfully."
+                            $installed += $kb
+                        }
+                        3 {
+                            Write-Log "[$($i+1)/$totalUpdates] $kb installed with errors." "WARN"
+                            $failed += $kb
+                        }
+                        4 {
+                            Write-Log "[$($i+1)/$totalUpdates] $kb installation failed." "ERROR"
+                            $failed += $kb
+                        }
+                        5 {
+                            Write-Log "[$($i+1)/$totalUpdates] $kb installation aborted." "WARN"
+                            $failed += $kb
+                        }
                         default {
-                            Write-Output "$kb — Result code: $($instResult.ResultCode)"
+                            Write-Log "[$($i+1)/$totalUpdates] $kb result code: $($instResult.ResultCode)"
                             $installed += $kb
                         }
                     }
 
                     if ($instResult.RebootRequired) {
-                        Write-Output "$kb — Reboot required to complete installation."
+                        Write-Log "[$($i+1)/$totalUpdates] $kb — Reboot required." "WARN"
                     }
 
                 } catch {
-                    Write-Warning "$kb — Install failed: $_"
+                    Write-Log "[$($i+1)/$totalUpdates] $kb install failed: $_" "ERROR"
                     $failed += $kb
                 }
             }
 
+            Write-Progress -Id 1 -Completed -Activity "Windows Update"
+
             # ── Summary ────────────────────────────────────
-            Write-Output "`n──────────────── Summary ────────────────"
-            Write-Output "Installed : $($installed.Count)  → $($installed -join ', ')"
-            Write-Output "Failed    : $($failed.Count)    → $($failed -join ', ')"
-            Write-Output "`nRestart manually when ready to apply updates."
+            Write-Output ""
+            Write-Log "──────────────── Summary ────────────────"
+            Write-Log "Installed : $($installed.Count)  → $($installed -join ', ')"
+            Write-Log "Failed    : $($failed.Count)    → $($failed -join ', ')"
+            Write-Log "Restart manually when ready to apply updates."
+            Write-Log "Full log saved to: $LogFile"
         }
     }
 
 } catch {
-    Write-Warning "`nUnexpected error: $_"
+    Write-Log "Unexpected error: $_" "ERROR"
 
 } finally {
+    Write-Progress -Id 1 -Completed -Activity "Windows Update" -ErrorAction SilentlyContinue
     Write-Output "`n─────────────────────────────────────────"
     Read-Host "Press Enter to exit"
 }
