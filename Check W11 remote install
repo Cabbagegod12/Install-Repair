@@ -1,0 +1,14 @@
+# Check init
+#
+#
+while (-not (Test-Path "C:\$WINDOWS.~BT")) {
+    Write-Output "Waiting for setup to initialise... $(Get-Date -Format 'HH:mm:ss')"
+    Start-Sleep -Seconds 10
+}
+Write-Output "Setup folder found - running!"
+#
+#
+# The -Wait flag keeps it live and streams new lines as they're written — like tail -f on Linux. Press Ctrl+C to stop watching.
+#
+#
+Get-Content "C:\$WINDOWS.~BT\Sources\Panther\setupact.log" -Tail 20 -Wait
