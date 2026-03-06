@@ -1,1 +1,1 @@
-setup.exe /auto upgrade /quiet /noreboot /dynamicupdate enable
+Start-Process "$drive\setup.exe" -ArgumentList "/auto upgrade /quiet /noreboot /dynamicupdate enable" -Wait
