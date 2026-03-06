@@ -32,6 +32,13 @@ function Write-Log {
     }
 }
 
+function Get-FriendlySize {
+    param([long]$Bytes)
+    if ($Bytes -le 0 -or $Bytes -gt 10GB) { return "Unknown size" }
+    if ($Bytes -gt 1GB) { return "$([math]::Round($Bytes / 1GB, 1)) GB" }
+    return "$([math]::Round($Bytes / 1MB, 1)) MB"
+}
+
 # --- Main ---
 try {
 
@@ -105,8 +112,8 @@ try {
             Write-Output "Multiple versions of $KBLabel found:"
             Write-Output ""
             for ($i = 0; $i -lt $matches.Count; $i++) {
-                $sizeMB = [math]::Round($matches[$i].MaxDownloadSize / 1MB, 1)
-                Write-Output "  [$($i+1)] $($matches[$i].Title)  ($sizeMB MB)"
+                $sz = Get-FriendlySize $matches[$i].MaxDownloadSize
+                Write-Output "  [$($i+1)] $($matches[$i].Title)  ($sz)"
                 Write-Log "Available: [$($i+1)] $($matches[$i].Title)"
             }
             Write-Output ""
@@ -130,20 +137,20 @@ try {
         # --- Download and Install ---
         if ($match) {
 
-            $sizeMB = [math]::Round($match.MaxDownloadSize / 1MB, 1)
+            $sizeStr = Get-FriendlySize $match.MaxDownloadSize
 
             Write-Output ""
             Write-Output "Update selected:"
             Write-Output ""
             Write-Output "  KB      : $KBLabel"
             Write-Output "  Title   : $($match.Title)"
-            Write-Output "  Size    : $sizeMB MB"
+            Write-Output "  Size    : $sizeStr"
             if ($match.MsrcSeverity) {
                 Write-Output "  Severity: $($match.MsrcSeverity)"
             }
             Write-Output ""
 
-            Write-Log "Selected: $($match.Title) ($sizeMB MB)"
+            Write-Log "Selected: $($match.Title) ($sizeStr)"
 
             $confirm = Read-Host "Download and install? (Y/N)"
             if ($confirm -ne 'Y') {
@@ -153,36 +160,50 @@ try {
                 $updateColl = New-Object -ComObject Microsoft.Update.UpdateColl
                 $updateColl.Add($match) | Out-Null
 
-                # --- Download ---
+                # --- Download (synchronous, main thread) ---
                 Write-Output ""
-                Write-Output "Downloading $KBLabel ($sizeMB MB) - please wait..."
+                Write-Output "Downloading $KBLabel ($sizeStr)"
+                Write-Output "  Started : $(Get-Date -Format 'HH:mm:ss')"
+                Write-Output "  Please wait - this window will update when complete..."
                 Write-Log "Downloading $KBLabel..."
 
                 $downloadOk = $false
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
                 try {
                     $downloader         = $session.CreateUpdateDownloader()
                     $downloader.Updates = $updateColl
                     $dlResult           = $downloader.Download()
+                    $sw.Stop()
 
                     if ($dlResult.ResultCode -eq 2) {
-                        Write-Log "$KBLabel downloaded successfully."
+                        Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss') (took $([math]::Round($sw.Elapsed.TotalSeconds))s)"
+                        Write-Log "$KBLabel downloaded successfully in $([math]::Round($sw.Elapsed.TotalSeconds)) seconds."
                         $downloadOk = $true
                     } else {
+                        Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss')"
                         Write-Log "$KBLabel download result code: $($dlResult.ResultCode)" "ERROR"
                     }
                 } catch {
+                    $sw.Stop()
                     Write-Log "$KBLabel download failed: $_" "ERROR"
                 }
 
-                # --- Install ---
+                # --- Install (synchronous, main thread) ---
                 if ($downloadOk) {
-                    Write-Output "Installing $KBLabel - please wait..."
+                    Write-Output ""
+                    Write-Output "Installing $KBLabel"
+                    Write-Output "  Started : $(Get-Date -Format 'HH:mm:ss')"
+                    Write-Output "  Please wait - this window will update when complete..."
                     Write-Log "Installing $KBLabel..."
 
+                    $sw.Restart()
                     try {
                         $installer         = $session.CreateUpdateInstaller()
                         $installer.Updates = $updateColl
                         $instResult        = $installer.Install()
+                        $sw.Stop()
+
+                        Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss') (took $([math]::Round($sw.Elapsed.TotalSeconds))s)"
 
                         switch ($instResult.ResultCode) {
                             2 { Write-Log "$KBLabel installed successfully." }
@@ -197,6 +218,7 @@ try {
                         }
 
                     } catch {
+                        $sw.Stop()
                         Write-Log "$KBLabel install failed: $_" "ERROR"
                     }
                 }
