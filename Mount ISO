@@ -1,2 +1,3 @@
-$iso = Mount-DiskImage -ImagePath $isoPath -PassThru
-$drive = ($iso | Get-Volume).DriveLetter + ":"
+$mount = Mount-DiskImage -ImagePath "C:\Windows\Temp\Win11.iso" -PassThru
+$driveLetter = ($mount | Get-Volume).DriveLetter
+Write-Output "Mounted at: $driveLetter`:"
