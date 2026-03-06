@@ -6,13 +6,11 @@
 param(
     [Parameter(Mandatory=$false)]
     [string]$KB,
-
     [Parameter(Mandatory=$false)]
     [string]$Version
 )
 
-# --- Logging setup ---
-$LogDir  = "C:\Temp\WULogs"
+$LogDir  = 'C:\Temp\WULogs'
 $LogFile = "$LogDir\WU_$(Get-Date -Format 'yyyy-MM-dd_HH-mm-ss').log"
 
 if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir | Out-Null }
@@ -20,37 +18,36 @@ if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir | Out
 function Write-Log {
     param(
         [string]$Message,
-        [ValidateSet("INFO","WARN","ERROR")][string]$Level = "INFO"
+        [ValidateSet('INFO','WARN','ERROR')][string]$Level = 'INFO'
     )
-    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-    $line      = "[$timestamp] [$Level] $Message"
+    $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $line = "[$timestamp] [$Level] $Message"
     Add-Content -Path $LogFile -Value $line
     switch ($Level) {
-        "WARN"  { Write-Warning $Message }
-        "ERROR" { Write-Warning $Message }
+        'WARN'  { Write-Warning $Message }
+        'ERROR' { Write-Warning $Message }
         default { Write-Output  $Message }
     }
 }
 
 function Get-FriendlySize {
     param([long]$Bytes)
-    if ($Bytes -le 0 -or $Bytes -gt 10GB) { return "Unknown size" }
+    if ($Bytes -le 0 -or $Bytes -gt 10GB) { return '' }
     if ($Bytes -gt 1GB) { return "$([math]::Round($Bytes / 1GB, 1)) GB" }
     return "$([math]::Round($Bytes / 1MB, 1)) MB"
 }
 
-# --- Main ---
 try {
 
     if (-not $KB) {
-        $KB = Read-Host "Enter KB number to install (e.g. KB5077181 or 5077181)"
+        $KB = Read-Host 'Enter KB number to install (e.g. KB5077181 or 5077181)'
     }
 
     $KB       = $KB.Trim()
-    $KBNumber = $KB -replace "^KB", ""
+    $KBNumber = $KB -replace '^KB', ''
     $KBLabel  = "KB$KBNumber"
 
-    Write-Log "-------------------------------------------"
+    Write-Log '-------------------------------------------'
     if ($Version) {
         Write-Log "Targeting: $KBLabel [Version filter: $Version]"
     } else {
@@ -58,10 +55,9 @@ try {
     }
     Write-Log "Log file: $LogFile"
 
-    # --- Search ---
-    Write-Output ""
+    Write-Output ''
     Write-Output "Searching Windows Update for $KBLabel..."
-    Write-Log "Searching Windows Update..."
+    Write-Log 'Searching Windows Update...'
 
     $session  = New-Object -ComObject Microsoft.Update.Session
     $searcher = $session.CreateUpdateSearcher()
@@ -75,58 +71,60 @@ try {
         }
     }
 
-    # --- Not found ---
     if ($matches.Count -eq 0) {
-        $alreadyInstalled = Get-HotFix -Id $KBLabel -ErrorAction SilentlyContinue
-        if ($alreadyInstalled) {
-            Write-Log "$KBLabel is already installed on this system." "WARN"
+        $already = Get-HotFix -Id $KBLabel -ErrorAction SilentlyContinue
+        if ($already) {
+            Write-Log "$KBLabel is already installed on this system." 'WARN'
         } else {
-            Write-Log "$KBLabel was not found in pending Windows Updates." "WARN"
-            Write-Log "It may not apply to this Windows version/architecture, or may require other updates first." "WARN"
+            Write-Log "$KBLabel was not found in pending Windows Updates." 'WARN'
+            Write-Log 'It may not apply to this Windows version/architecture, or may require other updates first.' 'WARN'
         }
 
     } else {
 
-        # --- Pick the right match ---
         $match = $null
 
         if ($Version) {
             $filtered = $matches | Where-Object { $_.Title -match [regex]::Escape($Version) }
             if ($filtered.Count -eq 0) {
-                Write-Log "$KBLabel found but no match for version '$Version'." "WARN"
-                Write-Output ""
-                Write-Output "Available versions:"
-                Write-Output ""
+                Write-Log "$KBLabel found but no match for version '$Version'." 'WARN'
+                Write-Output ''
+                Write-Output 'Available versions:'
+                Write-Output ''
                 $matches | ForEach-Object { Write-Output "  - $($_.Title)" }
-                Write-Output ""
-                Write-Output "Re-run without -Version to pick manually, or adjust your version string."
+                Write-Output ''
+                Write-Output 'Re-run without -Version to pick manually, or adjust your version string.'
             } else {
                 $match = $filtered[0]
                 if ($filtered.Count -gt 1) {
-                    Write-Log "Multiple matches for version '$Version' - using first result." "WARN"
+                    Write-Log "Multiple matches for version '$Version' - using first result." 'WARN'
                 }
             }
 
         } elseif ($matches.Count -gt 1) {
-            Write-Output ""
+            Write-Output ''
             Write-Output "Multiple versions of $KBLabel found:"
-            Write-Output ""
+            Write-Output ''
             for ($i = 0; $i -lt $matches.Count; $i++) {
                 $sz = Get-FriendlySize $matches[$i].MaxDownloadSize
-                Write-Output "  [$($i+1)] $($matches[$i].Title)  ($sz)"
+                if ($sz) {
+                    Write-Output "  [$($i+1)] $($matches[$i].Title)  ($sz)"
+                } else {
+                    Write-Output "  [$($i+1)] $($matches[$i].Title)"
+                }
                 Write-Log "Available: [$($i+1)] $($matches[$i].Title)"
             }
-            Write-Output ""
-            $pick = Read-Host "Enter number to install (or Q to quit)"
+            Write-Output ''
+            $pick = Read-Host 'Enter number to install (or Q to quit)'
 
             if ($pick -match '^[Qq]$') {
-                Write-Log "User aborted." "WARN"
+                Write-Log 'User aborted.' 'WARN'
             } else {
                 $pickIndex = [int]$pick - 1
                 if ($pickIndex -ge 0 -and $pickIndex -lt $matches.Count) {
                     $match = $matches[$pickIndex]
                 } else {
-                    Write-Log "Invalid selection." "ERROR"
+                    Write-Log 'Invalid selection.' 'ERROR'
                 }
             }
 
@@ -134,37 +132,44 @@ try {
             $match = $matches[0]
         }
 
-        # --- Download and Install ---
         if ($match) {
 
             $sizeStr = Get-FriendlySize $match.MaxDownloadSize
 
-            Write-Output ""
-            Write-Output "Update selected:"
-            Write-Output ""
+            Write-Output ''
+            Write-Output 'Update selected:'
+            Write-Output ''
             Write-Output "  KB      : $KBLabel"
             Write-Output "  Title   : $($match.Title)"
-            Write-Output "  Size    : $sizeStr"
+            if ($sizeStr) {
+                Write-Output "  Size    : $sizeStr"
+            } else {
+                Write-Output '  Size    : Not reported by Windows Update'
+            }
             if ($match.MsrcSeverity) {
                 Write-Output "  Severity: $($match.MsrcSeverity)"
             }
-            Write-Output ""
+            Write-Output ''
 
             Write-Log "Selected: $($match.Title) ($sizeStr)"
 
-            $confirm = Read-Host "Download and install? (Y/N)"
+            $confirm = Read-Host 'Download and install? (Y/N)'
             if ($confirm -ne 'Y') {
-                Write-Log "User aborted." "WARN"
+                Write-Log 'User aborted.' 'WARN'
             } else {
 
                 $updateColl = New-Object -ComObject Microsoft.Update.UpdateColl
                 $updateColl.Add($match) | Out-Null
 
-                # --- Download (synchronous, main thread) ---
-                Write-Output ""
-                Write-Output "Downloading $KBLabel ($sizeStr)"
+                # --- Download ---
+                Write-Output ''
+                if ($sizeStr) {
+                    Write-Output "Downloading $KBLabel ($sizeStr)"
+                } else {
+                    Write-Output "Downloading $KBLabel"
+                }
                 Write-Output "  Started : $(Get-Date -Format 'HH:mm:ss')"
-                Write-Output "  Please wait - this window will update when complete..."
+                Write-Output '  Please wait - this window will update when complete...'
                 Write-Log "Downloading $KBLabel..."
 
                 $downloadOk = $false
@@ -181,19 +186,19 @@ try {
                         $downloadOk = $true
                     } else {
                         Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss')"
-                        Write-Log "$KBLabel download result code: $($dlResult.ResultCode)" "ERROR"
+                        Write-Log "$KBLabel download result code: $($dlResult.ResultCode)" 'ERROR'
                     }
                 } catch {
                     $sw.Stop()
-                    Write-Log "$KBLabel download failed: $_" "ERROR"
+                    Write-Log "$KBLabel download failed: $_" 'ERROR'
                 }
 
-                # --- Install (synchronous, main thread) ---
+                # --- Install ---
                 if ($downloadOk) {
-                    Write-Output ""
+                    Write-Output ''
                     Write-Output "Installing $KBLabel"
                     Write-Output "  Started : $(Get-Date -Format 'HH:mm:ss')"
-                    Write-Output "  Please wait - this window will update when complete..."
+                    Write-Output '  Please wait - this window will update when complete...'
                     Write-Log "Installing $KBLabel..."
 
                     $sw.Restart()
@@ -207,19 +212,19 @@ try {
 
                         switch ($instResult.ResultCode) {
                             2 { Write-Log "$KBLabel installed successfully." }
-                            3 { Write-Log "$KBLabel installed with errors."  "WARN"  }
-                            4 { Write-Log "$KBLabel installation failed."    "ERROR" }
-                            5 { Write-Log "$KBLabel installation aborted."   "WARN"  }
+                            3 { Write-Log "$KBLabel installed with errors."  'WARN'  }
+                            4 { Write-Log "$KBLabel installation failed."    'ERROR' }
+                            5 { Write-Log "$KBLabel installation aborted."   'WARN'  }
                             default { Write-Log "$KBLabel result code: $($instResult.ResultCode)" }
                         }
 
                         if ($instResult.RebootRequired) {
-                            Write-Log "$KBLabel - Reboot required to complete installation." "WARN"
+                            Write-Log "$KBLabel - Reboot required to complete installation." 'WARN'
                         }
 
                     } catch {
                         $sw.Stop()
-                        Write-Log "$KBLabel install failed: $_" "ERROR"
+                        Write-Log "$KBLabel install failed: $_" 'ERROR'
                     }
                 }
             }
@@ -229,10 +234,10 @@ try {
     Write-Log "Full log saved to: $LogFile"
 
 } catch {
-    Write-Log "Unexpected error: $_" "ERROR"
+    Write-Log "Unexpected error: $_" 'ERROR'
 
 } finally {
-    Write-Output ""
-    Write-Output "-----------------------------------------"
-    Read-Host "Press Enter to exit"
+    Write-Output ''
+    Write-Output '-----------------------------------------'
+    Read-Host 'Press Enter to exit'
 }
