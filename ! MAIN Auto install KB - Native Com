@@ -1,10 +1,7 @@
-
-# ─────────────────────────────────────────────
-#  Windows Update - Target Specific KB
-#  Run as Administrator
-#  Usage: .\install-kb.ps1 -KB KB5077181
-#         .\install-kb.ps1 -KB KB5077181 -Version 25H2
-# ─────────────────────────────────────────────
+# Windows Update - Target Specific KB
+# Run as Administrator
+# Usage: .\install-kb.ps1 -KB KB5077181
+#        .\install-kb.ps1 -KB KB5077181 -Version 25H2
 
 param(
     [Parameter(Mandatory=$false)]
@@ -14,7 +11,7 @@ param(
     [string]$Version
 )
 
-# ── Logging setup ─────────────────────────────
+# --- Logging setup ---
 $LogDir  = "C:\Temp\WULogs"
 $LogFile = "$LogDir\WU_$(Get-Date -Format 'yyyy-MM-dd_HH-mm-ss').log"
 
@@ -35,10 +32,9 @@ function Write-Log {
     }
 }
 
-# ── Main ───────────────────────────────────────
+# --- Main ---
 try {
 
-    # ── Prompt for KB if not passed as parameter ──
     if (-not $KB) {
         $KB = Read-Host "Enter KB number to install (e.g. KB5077181 or 5077181)"
     }
@@ -47,19 +43,23 @@ try {
     $KBNumber = $KB -replace "^KB", ""
     $KBLabel  = "KB$KBNumber"
 
-    Write-Log "─────────────────────────────────────────"
-    Write-Log "Targeting: $KBLabel$(if ($Version) { " [Version filter: $Version]" })"
+    Write-Log "-------------------------------------------"
+    if ($Version) {
+        Write-Log "Targeting: $KBLabel [Version filter: $Version]"
+    } else {
+        Write-Log "Targeting: $KBLabel"
+    }
     Write-Log "Log file: $LogFile"
 
-    # ── Search ────────────────────────────────────
-    Write-Output "`nSearching Windows Update for ${KBLabel}..."
+    # --- Search ---
+    Write-Output ""
+    Write-Output "Searching Windows Update for $KBLabel..."
     Write-Log "Searching Windows Update..."
 
     $session  = New-Object -ComObject Microsoft.Update.Session
     $searcher = $session.CreateUpdateSearcher()
     $result   = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
 
-    # Collect all matches for this KB
     $matches = @()
     for ($i = 0; $i -lt $result.Updates.Count; $i++) {
         $u = $result.Updates.Item($i)
@@ -68,41 +68,45 @@ try {
         }
     }
 
-    # ── Not found ─────────────────────────────────
+    # --- Not found ---
     if ($matches.Count -eq 0) {
         $alreadyInstalled = Get-HotFix -Id $KBLabel -ErrorAction SilentlyContinue
         if ($alreadyInstalled) {
-            Write-Log "${KBLabel} is already installed on this system." "WARN"
+            Write-Log "$KBLabel is already installed on this system." "WARN"
         } else {
-            Write-Log "${KBLabel} was not found in pending Windows Updates." "WARN"
+            Write-Log "$KBLabel was not found in pending Windows Updates." "WARN"
             Write-Log "It may not apply to this Windows version/architecture, or may require other updates first." "WARN"
         }
 
     } else {
 
-        # ── Pick the right match ───────────────────────
+        # --- Pick the right match ---
         $match = $null
 
         if ($Version) {
-            # Filter by version string
             $filtered = $matches | Where-Object { $_.Title -match [regex]::Escape($Version) }
             if ($filtered.Count -eq 0) {
-                Write-Log "${KBLabel} found but no match for version '$Version'." "WARN"
-                Write-Output "`nAvailable versions:`n"
-                $matches | ForEach-Object { Write-Output "  — $($_.Title)" }
-                Write-Output "`nRe-run without -Version to pick manually, or adjust your version string."
+                Write-Log "$KBLabel found but no match for version '$Version'." "WARN"
+                Write-Output ""
+                Write-Output "Available versions:"
+                Write-Output ""
+                $matches | ForEach-Object { Write-Output "  - $($_.Title)" }
+                Write-Output ""
+                Write-Output "Re-run without -Version to pick manually, or adjust your version string."
             } else {
                 $match = $filtered[0]
                 if ($filtered.Count -gt 1) {
-                    Write-Log "Multiple matches for version '$Version' — using first result." "WARN"
+                    Write-Log "Multiple matches for version '$Version' - using first result." "WARN"
                 }
             }
 
         } elseif ($matches.Count -gt 1) {
-            # Multiple matches — let user pick
-            Write-Output "`nMultiple versions of ${KBLabel} found:`n"
+            Write-Output ""
+            Write-Output "Multiple versions of $KBLabel found:"
+            Write-Output ""
             for ($i = 0; $i -lt $matches.Count; $i++) {
-                Write-Output "  [$($i+1)] $($matches[$i].Title)  ($([math]::Round($matches[$i].MaxDownloadSize / 1MB, 1)) MB)"
+                $sizeMB = [math]::Round($matches[$i].MaxDownloadSize / 1MB, 1)
+                Write-Output "  [$($i+1)] $($matches[$i].Title)  ($sizeMB MB)"
                 Write-Log "Available: [$($i+1)] $($matches[$i].Title)"
             }
             Write-Output ""
@@ -123,18 +127,23 @@ try {
             $match = $matches[0]
         }
 
-        # ── Download & Install ─────────────────────────
+        # --- Download and Install ---
         if ($match) {
 
-            Write-Output "`nUpdate selected:"
-            [PSCustomObject]@{
-                KB       = $KBLabel
-                Title    = $match.Title
-                SizeMB   = [math]::Round($match.MaxDownloadSize / 1MB, 1)
-                Severity = if ($match.MsrcSeverity) { $match.MsrcSeverity } else { "—" }
-            } | Format-Table -AutoSize
+            $sizeMB = [math]::Round($match.MaxDownloadSize / 1MB, 1)
 
-            Write-Log "Selected: $($match.Title) ($([math]::Round($match.MaxDownloadSize / 1MB, 1)) MB)"
+            Write-Output ""
+            Write-Output "Update selected:"
+            Write-Output ""
+            Write-Output "  KB      : $KBLabel"
+            Write-Output "  Title   : $($match.Title)"
+            Write-Output "  Size    : $sizeMB MB"
+            if ($match.MsrcSeverity) {
+                Write-Output "  Severity: $($match.MsrcSeverity)"
+            }
+            Write-Output ""
+
+            Write-Log "Selected: $($match.Title) ($sizeMB MB)"
 
             $confirm = Read-Host "Download and install? (Y/N)"
             if ($confirm -ne 'Y') {
@@ -144,9 +153,10 @@ try {
                 $updateColl = New-Object -ComObject Microsoft.Update.UpdateColl
                 $updateColl.Add($match) | Out-Null
 
-                # ── Download ──────────────────────────────
-                Write-Output "`nDownloading ${KBLabel} ($([math]::Round($match.MaxDownloadSize / 1MB, 1)) MB) — please wait..."
-                Write-Log "Downloading ${KBLabel}..."
+                # --- Download ---
+                Write-Output ""
+                Write-Output "Downloading $KBLabel ($sizeMB MB) - please wait..."
+                Write-Log "Downloading $KBLabel..."
 
                 $downloadOk = $false
                 try {
@@ -155,19 +165,19 @@ try {
                     $dlResult           = $downloader.Download()
 
                     if ($dlResult.ResultCode -eq 2) {
-                        Write-Log "${KBLabel} downloaded successfully."
+                        Write-Log "$KBLabel downloaded successfully."
                         $downloadOk = $true
                     } else {
-                        Write-Log "${KBLabel} download result code: $($dlResult.ResultCode)" "ERROR"
+                        Write-Log "$KBLabel download result code: $($dlResult.ResultCode)" "ERROR"
                     }
                 } catch {
-                    Write-Log "${KBLabel} download failed: $_" "ERROR"
+                    Write-Log "$KBLabel download failed: $_" "ERROR"
                 }
 
-                # ── Install ───────────────────────────────
+                # --- Install ---
                 if ($downloadOk) {
-                    Write-Output "Installing ${KBLabel} — please wait..."
-                    Write-Log "Installing ${KBLabel}..."
+                    Write-Output "Installing $KBLabel - please wait..."
+                    Write-Log "Installing $KBLabel..."
 
                     try {
                         $installer         = $session.CreateUpdateInstaller()
@@ -175,19 +185,19 @@ try {
                         $instResult        = $installer.Install()
 
                         switch ($instResult.ResultCode) {
-                            2 { Write-Log "${KBLabel} installed successfully." }
-                            3 { Write-Log "${KBLabel} installed with errors."  "WARN"  }
-                            4 { Write-Log "${KBLabel} installation failed."    "ERROR" }
-                            5 { Write-Log "${KBLabel} installation aborted."   "WARN"  }
-                            default { Write-Log "${KBLabel} result code: $($instResult.ResultCode)" }
+                            2 { Write-Log "$KBLabel installed successfully." }
+                            3 { Write-Log "$KBLabel installed with errors."  "WARN"  }
+                            4 { Write-Log "$KBLabel installation failed."    "ERROR" }
+                            5 { Write-Log "$KBLabel installation aborted."   "WARN"  }
+                            default { Write-Log "$KBLabel result code: $($instResult.ResultCode)" }
                         }
 
                         if ($instResult.RebootRequired) {
-                            Write-Log "${KBLabel} — Reboot required to complete installation." "WARN"
+                            Write-Log "$KBLabel - Reboot required to complete installation." "WARN"
                         }
 
                     } catch {
-                        Write-Log "${KBLabel} install failed: $_" "ERROR"
+                        Write-Log "$KBLabel install failed: $_" "ERROR"
                     }
                 }
             }
@@ -200,6 +210,7 @@ try {
     Write-Log "Unexpected error: $_" "ERROR"
 
 } finally {
-    Write-Output "`n─────────────────────────────────────────"
+    Write-Output ""
+    Write-Output "-----------------------------------------"
     Read-Host "Press Enter to exit"
 }
