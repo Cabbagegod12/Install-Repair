@@ -1,0 +1,2 @@
+$iso = Mount-DiskImage -ImagePath $isoPath -PassThru
+$drive = ($iso | Get-Volume).DriveLetter + ":"
