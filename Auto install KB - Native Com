@@ -1,0 +1,48 @@
+# ── Download using WU COM downloader ──────────
+try {
+    Write-Output "`nDownloading $kb ($([math]::Round($u.MaxDownloadSize / 1MB, 1)) MB)..."
+    
+    $updateColl = New-Object -ComObject Microsoft.Update.UpdateColl
+    $updateColl.Add($u) | Out-Null
+
+    $downloader        = $session.CreateUpdateDownloader()
+    $downloader.Updates = $updateColl
+    $downloadResult    = $downloader.Download()
+
+    if ($downloadResult.ResultCode -eq 2) {
+        Write-Output "$kb downloaded successfully."
+    } else {
+        Write-Warning "$kb — Download result code: $($downloadResult.ResultCode)"
+        $failed += $kb
+        return
+    }
+} catch {
+    Write-Warning "$kb — Download failed: $_"
+    $failed += $kb
+    return
+}
+
+# ── Install using WU COM installer ────────────
+try {
+    Write-Output "Installing $kb..."
+
+    $installer         = $session.CreateUpdateInstaller()
+    $installer.Updates = $updateColl
+    $installResult     = $installer.Install()
+
+    switch ($installResult.ResultCode) {
+        2 { Write-Output "$kb installed successfully.";     $installed += $kb }
+        3 { Write-Output "$kb installed with errors.";      $failed    += $kb }
+        4 { Write-Warning "$kb — Installation failed.";     $failed    += $kb }
+        5 { Write-Warning "$kb — Installation aborted.";    $failed    += $kb }
+        default { Write-Output "$kb result code: $($installResult.ResultCode)"; $installed += $kb }
+    }
+
+    if ($installResult.RebootRequired) {
+        Write-Output "$kb — Reboot pending."
+    }
+
+} catch {
+    Write-Warning "$kb — Install failed: $_"
+    $failed += $kb
+}
