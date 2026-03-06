@@ -1,48 +1,110 @@
-# ── Download using WU COM downloader ──────────
+# ─────────────────────────────────────────────
+#  Windows Update - Find, Download & Install
+#  Run as Administrator
+# ─────────────────────────────────────────────
+
 try {
-    Write-Output "`nDownloading $kb ($([math]::Round($u.MaxDownloadSize / 1MB, 1)) MB)..."
-    
-    $updateColl = New-Object -ComObject Microsoft.Update.UpdateColl
-    $updateColl.Add($u) | Out-Null
 
-    $downloader        = $session.CreateUpdateDownloader()
-    $downloader.Updates = $updateColl
-    $downloadResult    = $downloader.Download()
+    Write-Output "`nSearching for pending updates..."
+    $session  = New-Object -ComObject Microsoft.Update.Session
+    $searcher = $session.CreateUpdateSearcher()
+    $result   = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
 
-    if ($downloadResult.ResultCode -eq 2) {
-        Write-Output "$kb downloaded successfully."
+    if ($result.Updates.Count -eq 0) {
+        Write-Output "No pending updates found. System is up to date."
     } else {
-        Write-Warning "$kb — Download result code: $($downloadResult.ResultCode)"
-        $failed += $kb
-        return
+
+        # ── Summary table ──────────────────────────────
+        Write-Output "`nPending Updates Found:`n"
+        $result.Updates | ForEach-Object {
+            [PSCustomObject]@{
+                KB       = if ($_.KBArticleIDs.Count -gt 0) { "KB$($_.KBArticleIDs[0])" } else { "No KB" }
+                Title    = $_.Title
+                SizeMB   = [math]::Round($_.MaxDownloadSize / 1MB, 1)
+                Severity = if ($_.MsrcSeverity) { $_.MsrcSeverity } else { "—" }
+            }
+        } | Format-Table -AutoSize
+
+        # ── Confirm before proceeding ──────────────────
+        $confirm = Read-Host "Download and install all updates? (Y/N)"
+        if ($confirm -ne 'Y') {
+            Write-Output "Aborted."
+        } else {
+
+            $installed = @()
+            $failed    = @()
+
+            for ($i = 0; $i -lt $result.Updates.Count; $i++) {
+
+                $u  = $result.Updates.Item($i)
+                $kb = if ($u.KBArticleIDs.Count -gt 0) { "KB$($u.KBArticleIDs[0])" } else { "NoKB_$i" }
+
+                # ── Build update collection (scoped outside try blocks) ──
+                $updateColl = New-Object -ComObject Microsoft.Update.UpdateColl
+                $updateColl.Add($u) | Out-Null
+
+                # ── Download ──────────────────────────────────────────────
+                Write-Output "`nDownloading $kb ($([math]::Round($u.MaxDownloadSize / 1MB, 1)) MB)..."
+                $downloadOk = $false
+                try {
+                    $downloader         = $session.CreateUpdateDownloader()
+                    $downloader.Updates = $updateColl
+                    $dlResult           = $downloader.Download()
+
+                    if ($dlResult.ResultCode -eq 2) {
+                        Write-Output "$kb downloaded successfully."
+                        $downloadOk = $true
+                    } else {
+                        Write-Warning "$kb — Download result code: $($dlResult.ResultCode)"
+                        $failed += $kb
+                    }
+                } catch {
+                    Write-Warning "$kb — Download failed: $_"
+                    $failed += $kb
+                }
+
+                if (-not $downloadOk) { continue }
+
+                # ── Install ───────────────────────────────────────────────
+                Write-Output "Installing $kb..."
+                try {
+                    $installer         = $session.CreateUpdateInstaller()
+                    $installer.Updates = $updateColl
+                    $instResult        = $installer.Install()
+
+                    switch ($instResult.ResultCode) {
+                        2 { Write-Output "$kb installed successfully.";   $installed += $kb }
+                        3 { Write-Warning "$kb — Installed with errors."; $failed    += $kb }
+                        4 { Write-Warning "$kb — Installation failed.";   $failed    += $kb }
+                        5 { Write-Warning "$kb — Installation aborted.";  $failed    += $kb }
+                        default {
+                            Write-Output "$kb — Result code: $($instResult.ResultCode)"
+                            $installed += $kb
+                        }
+                    }
+
+                    if ($instResult.RebootRequired) {
+                        Write-Output "$kb — Reboot required to complete installation."
+                    }
+
+                } catch {
+                    Write-Warning "$kb — Install failed: $_"
+                    $failed += $kb
+                }
+            }
+
+            # ── Summary ────────────────────────────────────
+            Write-Output "`n──────────────── Summary ────────────────"
+            Write-Output "Installed : $($installed.Count)  → $($installed -join ', ')"
+            Write-Output "Failed    : $($failed.Count)    → $($failed -join ', ')"
+            Write-Output "`nRestart manually when ready to apply updates."
+        }
     }
+
 } catch {
-    Write-Warning "$kb — Download failed: $_"
-    $failed += $kb
-    return
-}
+    Write-Warning "`nUnexpected error: $_"
 
-# ── Install using WU COM installer ────────────
-try {
-    Write-Output "Installing $kb..."
-
-    $installer         = $session.CreateUpdateInstaller()
-    $installer.Updates = $updateColl
-    $installResult     = $installer.Install()
-
-    switch ($installResult.ResultCode) {
-        2 { Write-Output "$kb installed successfully.";     $installed += $kb }
-        3 { Write-Output "$kb installed with errors.";      $failed    += $kb }
-        4 { Write-Warning "$kb — Installation failed.";     $failed    += $kb }
-        5 { Write-Warning "$kb — Installation aborted.";    $failed    += $kb }
-        default { Write-Output "$kb result code: $($installResult.ResultCode)"; $installed += $kb }
-    }
-
-    if ($installResult.RebootRequired) {
-        Write-Output "$kb — Reboot pending."
-    }
-
-} catch {
-    Write-Warning "$kb — Install failed: $_"
-    $failed += $kb
+} finally {
+    Write-Output "`n─────────────────────────────────────────"
+    Read-Host "Press Enter to exit"
 }
