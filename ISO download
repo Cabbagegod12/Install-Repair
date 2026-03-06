@@ -1,0 +1,4 @@
+$isoUrl = "YOUR_ISO_URL_HERE"
+$isoPath = "C:\Windows\Temp\Win11.iso"
+
+Start-BitsTransfer -Source $isoUrl -Destination $isoPath
