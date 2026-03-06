@@ -1,4 +1,4 @@
-# LIVE LOG
+# -----LIVE LOG-------
 #
 while ($true) {
     $log = Get-Content "C:\`$WINDOWS.~BT\Sources\Panther\setupact.log" -ErrorAction SilentlyContinue
@@ -10,14 +10,11 @@ while ($true) {
     Write-Output $phase
     Start-Sleep -Seconds 5
 }
-
-
-
-
-
+#
+#-------Check processes are still running-------
+#
 Get-Process | Where-Object { $_.Name -match "setup|SetupHost|SetupPrep" } | Format-Table Name, Id, CPU -AutoSize
 #
-# Check init
 #
 #
 while (-not (Test-Path "C:\$WINDOWS.~BT")) {
@@ -26,14 +23,12 @@ while (-not (Test-Path "C:\$WINDOWS.~BT")) {
 }
 Write-Output "Setup folder found - running!"
 #
+#---------Log file display to PS------------
 #
-# The -Wait flag keeps it live and streams new lines as they're written — like tail -f on Linux. Press Ctrl+C to stop watching.
-#
-#
-Get-Content "C:\$WINDOWS.~BT\Sources\Panther\setupact.log" -Tail 20 -Wait
+Get-Content "C:\`$WINDOWS.~BT\Sources\Panther\setupact.log" -Tail 20
 #
 #
-LOGS
+----- Dump Logs to C:\Windows\Panther\NewOS\---------
 #
 #
 Get-Content "C:\$WINDOWS.~BT\Sources\Panther\setupact.log" -Tail 30 -ErrorAction SilentlyContinue
