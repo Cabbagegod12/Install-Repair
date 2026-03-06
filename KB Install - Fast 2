@@ -1,276 +1,253 @@
-# ============================================
-# Ninja Smart KB Installer (MSU)
-# - Local MSU OR Microsoft Catalog direct URL
-# - Download: BITS sync (primary) + curl fallback
-# - Install: wusa /quiet /norestart
-# - Log: C:\Temp\NinjaKBLogs\InstallOnly.log
-#
-# Exit Codes:
-#   0  = Installed OK (or installed + reboot required)
-#   10 = Already installed
-#   20 = Source missing / Download failed
-#   30 = Install failed
-#   31 = Reboot pending
-#   32 = Not applicable / superseded
-#   98 = Timed out
-#   99 = Missing config / other
-# ============================================
+# Windows Update - Target Specific KB
+# Run as Administrator
+# Usage: .\install-kb.ps1 -KB KB5077181
+#        .\install-kb.ps1 -KB KB5077181 -Version 25H2
 
-# ================== CONFIG (EDIT THESE) ==================
-$CfgKB = "KB5077181"
+param(
+    [Parameter(Mandatory=$false)]
+    [string]$KB,
+    [Parameter(Mandatory=$false)]
+    [string]$Version
+)
 
-# Choose ONE source:
-$CfgLocalMsu  = ""   # e.g. ""
-$CfgSourceUrl = "https://catalog.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/eb8d76c6-f362-4354-ad8c-cdfd1d8390a8/public/windows11.0-kb5077181-x64_33d38563662e659ceb84fb8b65aa05ce5876f5a4.msu"
+$LogDir  = 'C:\Temp\WULogs'
+$LogFile = "$LogDir\WU_$(Get-Date -Format 'yyyy-MM-dd_HH-mm-ss').log"
 
-$CfgMaxMinutes = 60
-$CfgKeepMsu    = $true
-# =========================================================
-
-try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue } catch {}
-$ErrorActionPreference = "SilentlyContinue"
-
-# ---------- Logging ----------
-$LogDir = "C:\Temp\NinjaKBLogs"
-if (!(Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
-$Log = Join-Path $LogDir "InstallOnly.log"
+if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir | Out-Null }
 
 function Write-Log {
-    param([string]$Msg)
-    "$((Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))`t$Msg" | Out-File -FilePath $Log -Append -Encoding UTF8
-}
-
-function Tail-CBS {
-    param([int]$Lines = 40)
-    try {
-        Write-Log "CBS Tail ($Lines lines):"
-        Get-Content C:\Windows\Logs\CBS\CBS.log -Tail $Lines | ForEach-Object { Write-Log "CBS: $_" }
-    } catch {
-        Write-Log "CBS Tail failed: $($_.Exception.Message)"
-    }
-}
-
-# ---------- System checks ----------
-function Test-PendingReboot {
-    return (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") -or
-           (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired")
-}
-
-function Test-KBInstalled {
-    param([string]$KbId)
-    try {
-        $hit = Get-WindowsPackage -Online | Where-Object {
-            ($_.PackageState -eq "Installed") -and ($_.PackageName -match [Regex]::Escape($KbId))
-        } | Select-Object -First 1
-        return [bool]$hit
-    } catch { return $false }
-}
-
-function Get-LatestRollupFixVersion {
-    try {
-        $pkgs = Get-WindowsPackage -Online | Where-Object {
-            ($_.PackageState -eq "Installed") -and ($_.PackageName -like "*Package_for_RollupFix*")
-        }
-        if (-not $pkgs) { return $null }
-
-        $rows = foreach ($p in $pkgs) {
-            if ($p.PackageName -match "~~(\d+\.\d+\.\d+\.\d+)") {
-                [pscustomobject]@{ Version = $matches[1]; Name = $p.PackageName }
-            }
-        }
-        if (-not $rows) { return $null }
-
-        ($rows | Sort-Object {[version]$_.Version} -Descending | Select-Object -First 1).Version
-    } catch { return $null }
-}
-
-# ---------- Download ----------
-function Download-FileSmart {
     param(
-        [Parameter(Mandatory=$true)][string]$Url,
-        [Parameter(Mandatory=$true)][string]$Dest
+        [string]$Message,
+        [ValidateSet('INFO','WARN','ERROR')][string]$Level = 'INFO'
     )
+    $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $line = "[$timestamp] [$Level] $Message"
+    Add-Content -Path $LogFile -Value $line
+    switch ($Level) {
+        'WARN'  { Write-Warning $Message }
+        'ERROR' { Write-Warning $Message }
+        default { Write-Output  $Message }
+    }
+}
 
-    $destDir = Split-Path $Dest -Parent
-    if (!(Test-Path $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
+function Get-FriendlySize {
+    param([long]$Bytes)
+    if ($Bytes -le 0 -or $Bytes -gt 10GB) { return '' }
+    if ($Bytes -gt 1GB) { return "$([math]::Round($Bytes / 1GB, 1)) GB" }
+    return "$([math]::Round($Bytes / 1MB, 1)) MB"
+}
 
-    # remove tiny partials
-    try {
-        if ((Test-Path $Dest) -and ((Get-Item $Dest).Length -lt 1MB)) {
-            Remove-Item -Force $Dest -ErrorAction SilentlyContinue
+try {
+
+    if (-not $KB) {
+        $KB = Read-Host 'Enter KB number to install (e.g. KB5077181 or 5077181)'
+    }
+
+    $KB       = $KB.Trim()
+    $KBNumber = $KB -replace '^KB', ''
+    $KBLabel  = "KB$KBNumber"
+
+    Write-Log '-------------------------------------------'
+    if ($Version) {
+        Write-Log "Targeting: $KBLabel [Version filter: $Version]"
+    } else {
+        Write-Log "Targeting: $KBLabel"
+    }
+    Write-Log "Log file: $LogFile"
+
+    Write-Output ''
+    Write-Output "Searching Windows Update for $KBLabel..."
+    Write-Log 'Searching Windows Update...'
+
+    $session  = New-Object -ComObject Microsoft.Update.Session
+    $searcher = $session.CreateUpdateSearcher()
+    $result   = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+
+    $matches = @()
+    for ($i = 0; $i -lt $result.Updates.Count; $i++) {
+        $u = $result.Updates.Item($i)
+        if ($u.KBArticleIDs -contains $KBNumber) {
+            $matches += $u
         }
-    } catch {}
+    }
 
-    # --- BITS sync ---
-    try {
-        Write-Log "DL: BITS sync start"
-        Import-Module BitsTransfer -ErrorAction SilentlyContinue | Out-Null
+    if ($matches.Count -eq 0) {
+        $already = Get-HotFix -Id $KBLabel -ErrorAction SilentlyContinue
+        if ($already) {
+            Write-Log "$KBLabel is already installed on this system." 'WARN'
+        } else {
+            Write-Log "$KBLabel was not found in pending Windows Updates." 'WARN'
+            Write-Log 'It may not apply to this Windows version/architecture, or may require other updates first.' 'WARN'
+        }
 
-        try {
-            $svc = Get-Service BITS -ErrorAction Stop
-            if ($svc.Status -ne "Running") {
-                Write-Log "DL: Starting BITS service"
-                Start-Service BITS -ErrorAction SilentlyContinue
-                Start-Sleep -Seconds 2
+    } else {
+
+        $match = $null
+
+        if ($Version) {
+            $filtered = $matches | Where-Object { $_.Title -match [regex]::Escape($Version) }
+            if ($filtered.Count -eq 0) {
+                Write-Log "$KBLabel found but no match for version '$Version'." 'WARN'
+                Write-Output ''
+                Write-Output 'Available versions:'
+                Write-Output ''
+                $matches | ForEach-Object { Write-Output "  - $($_.Title)" }
+                Write-Output ''
+                Write-Output 'Re-run without -Version to pick manually, or adjust your version string.'
+            } else {
+                $match = $filtered[0]
+                if ($filtered.Count -gt 1) {
+                    Write-Log "Multiple matches for version '$Version' - using first result." 'WARN'
+                }
             }
-        } catch {
-            Write-Log "DL: BITS service check failed: $($_.Exception.Message)"
+
+        } elseif ($matches.Count -gt 1) {
+            Write-Output ''
+            Write-Output "Multiple versions of $KBLabel found:"
+            Write-Output ''
+            for ($i = 0; $i -lt $matches.Count; $i++) {
+                $sz = Get-FriendlySize $matches[$i].MaxDownloadSize
+                if ($sz) {
+                    Write-Output "  [$($i+1)] $($matches[$i].Title)  ($sz)"
+                } else {
+                    Write-Output "  [$($i+1)] $($matches[$i].Title)"
+                }
+                Write-Log "Available: [$($i+1)] $($matches[$i].Title)"
+            }
+            Write-Output ''
+            $pick = Read-Host 'Enter number to install (or Q to quit)'
+
+            if ($pick -match '^[Qq]$') {
+                Write-Log 'User aborted.' 'WARN'
+            } else {
+                $pickIndex = [int]$pick - 1
+                if ($pickIndex -ge 0 -and $pickIndex -lt $matches.Count) {
+                    $match = $matches[$pickIndex]
+                } else {
+                    Write-Log 'Invalid selection.' 'ERROR'
+                }
+            }
+
+        } else {
+            $match = $matches[0]
         }
 
-        Start-BitsTransfer -Source $Url -Destination $Dest -ErrorAction Stop
+        if ($match) {
 
-        if ((Test-Path $Dest) -and ((Get-Item $Dest).Length -gt 1MB)) {
-            Write-Log "DL: BITS complete. Size=$((Get-Item $Dest).Length)"
-            return
+            $sizeStr = Get-FriendlySize $match.MaxDownloadSize
+
+            Write-Output ''
+            Write-Output 'Update selected:'
+            Write-Output ''
+            Write-Output "  KB      : $KBLabel"
+            Write-Output "  Title   : $($match.Title)"
+            if ($sizeStr) {
+                Write-Output "  Size    : $sizeStr"
+            } else {
+                Write-Output '  Size    : Not reported by Windows Update'
+            }
+            if ($match.MsrcSeverity) {
+                Write-Output "  Severity: $($match.MsrcSeverity)"
+            }
+            if ($match.EulaAccepted -eq $false) {
+                Write-Output '  EULA    : Requires acceptance (will be accepted automatically)'
+            }
+            Write-Output ''
+
+            Write-Log "Selected: $($match.Title) ($sizeStr)"
+
+            $confirm = Read-Host 'Download and install? (Y/N)'
+            if ($confirm -ne 'Y') {
+                Write-Log 'User aborted.' 'WARN'
+            } else {
+
+                # Accept EULA if required - feature upgrades silently skip download without this
+                if ($match.EulaAccepted -eq $false) {
+                    Write-Output '  Accepting license terms...'
+                    $match.AcceptEula()
+                    Write-Log 'EULA accepted.'
+                }
+
+                $updateColl = New-Object -ComObject Microsoft.Update.UpdateColl
+                $updateColl.Add($match) | Out-Null
+
+                # --- Download ---
+                Write-Output ''
+                if ($sizeStr) {
+                    Write-Output "Downloading $KBLabel ($sizeStr)"
+                } else {
+                    Write-Output "Downloading $KBLabel"
+                }
+                Write-Output "  Started : $(Get-Date -Format 'HH:mm:ss')"
+                Write-Output '  Please wait - this window will update when complete...'
+                Write-Log "Downloading $KBLabel..."
+
+                $downloadOk = $false
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                try {
+                    $downloader         = $session.CreateUpdateDownloader()
+                    $downloader.Updates = $updateColl
+                    $dlResult           = $downloader.Download()
+                    $sw.Stop()
+
+                    if ($dlResult.ResultCode -eq 2) {
+                        Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss') (took $([math]::Round($sw.Elapsed.TotalSeconds))s)"
+                        Write-Log "$KBLabel downloaded successfully in $([math]::Round($sw.Elapsed.TotalSeconds)) seconds."
+                        $downloadOk = $true
+                    } else {
+                        Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss')"
+                        Write-Log "$KBLabel download result code: $($dlResult.ResultCode)" 'ERROR'
+                    }
+                } catch {
+                    $sw.Stop()
+                    Write-Log "$KBLabel download failed: $_" 'ERROR'
+                }
+
+                # --- Install ---
+                if ($downloadOk) {
+                    Write-Output ''
+                    Write-Output "Installing $KBLabel"
+                    Write-Output "  Started : $(Get-Date -Format 'HH:mm:ss')"
+                    Write-Output '  Please wait - this window will update when complete...'
+                    Write-Log "Installing $KBLabel..."
+
+                    $sw.Restart()
+                    try {
+                        $installer         = $session.CreateUpdateInstaller()
+                        $installer.Updates = $updateColl
+                        $instResult        = $installer.Install()
+                        $sw.Stop()
+
+                        Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss') (took $([math]::Round($sw.Elapsed.TotalSeconds))s)"
+
+                        switch ($instResult.ResultCode) {
+                            2 { Write-Log "$KBLabel installed successfully." }
+                            3 { Write-Log "$KBLabel installed with errors."  'WARN'  }
+                            4 { Write-Log "$KBLabel installation failed."    'ERROR' }
+                            5 { Write-Log "$KBLabel installation aborted."   'WARN'  }
+                            default { Write-Log "$KBLabel result code: $($instResult.ResultCode)" }
+                        }
+
+                        if ($instResult.RebootRequired) {
+                            Write-Log "$KBLabel - Reboot required to complete installation." 'WARN'
+                        }
+
+                    } catch {
+                        $sw.Stop()
+                        Write-Log "$KBLabel install failed: $_" 'ERROR'
+                    }
+                }
+            }
         }
-        throw "BITS completed but file missing/small"
-    }
-    catch {
-        Write-Log "DL: BITS failed: $($_.Exception.Message)"
     }
 
-    # --- curl fallback ---
-    Write-Log "DL: curl fallback start"
-    $curl = Join-Path $env:SystemRoot "System32\curl.exe"
-    if (!(Test-Path $curl)) { $curl = "curl.exe" }
+    Write-Log "Full log saved to: $LogFile"
 
-    $p = Start-Process -FilePath $curl -ArgumentList @(
-        "-L","--retry","5","--retry-delay","2",
-        "--output",$Dest,
-        $Url
-    ) -NoNewWindow -PassThru
+} catch {
+    Write-Log "Unexpected error: $_" 'ERROR'
 
-    $last = -1
-    while (-not $p.HasExited) {
-        Start-Sleep -Seconds 5
-        if (Test-Path $Dest) {
-            $len = (Get-Item $Dest).Length
-            if ($len -ne $last) { Write-Log "DL: curl bytes=$len"; $last = $len }
-        }
-    }
-
-    if ($p.ExitCode -ne 0) { throw "curl exit code $($p.ExitCode)" }
-    if (-not (Test-Path $Dest)) { throw "curl finished but file missing" }
-    if ((Get-Item $Dest).Length -lt 1MB) { throw "curl finished but file too small" }
-
-    Write-Log "DL: curl complete. Size=$((Get-Item $Dest).Length)"
-}
-
-# =========================
-# Main
-# =========================
-Write-Log "=== Smart KB Installer Started ==="
-Write-Log "DEBUG: KB='$CfgKB' Local='$CfgLocalMsu' Url='$CfgSourceUrl'"
-
-if ([string]::IsNullOrWhiteSpace($CfgKB)) {
-    Write-Log "ERROR: Missing CfgKB"
-    exit 99
-}
-
-$KB = $CfgKB.Trim()
-if ($KB -notmatch "^KB") { $KB = "KB$KB" }
-
-$HasLocal = -not [string]::IsNullOrWhiteSpace($CfgLocalMsu)
-$HasUrl   = -not [string]::IsNullOrWhiteSpace($CfgSourceUrl)
-if (-not $HasLocal -and -not $HasUrl) {
-    Write-Log "ERROR: Provide CfgLocalMsu OR CfgSourceUrl"
-    exit 99
-}
-
-$os = Get-CimInstance Win32_OperatingSystem
-$Summary_OS = "$($os.Caption) Build $($os.BuildNumber)"
-Write-Log "OS: $Summary_OS"
-Write-Log "Target KB: $KB"
-
-if (Test-PendingReboot) {
-    Write-Log "Pending reboot detected. Aborting."
-    Write-Log "Summary: OS: $Summary_OS | Action: None | Result: Blocked by pending reboot | Reboot: Yes"
-    exit 31
-}
-
-if (Test-KBInstalled -KbId $KB) {
-    Write-Log "KB already installed (package check)."
-    Write-Log "Summary: OS: $Summary_OS | Action: None | Result: Already installed | Reboot: No"
-    exit 10
-}
-
-$tempDir  = "C:\Temp"
-if (!(Test-Path $tempDir)) { New-Item -ItemType Directory -Path $tempDir -Force | Out-Null }
-$tempPath = Join-Path $tempDir ("{0}.msu" -f $KB)
-
-if ($HasLocal) {
-    if (-not (Test-Path $CfgLocalMsu)) {
-        Write-Log "ERROR: Local MSU missing: $CfgLocalMsu"
-        exit 20
-    }
-    Write-Log "Using local MSU: $CfgLocalMsu"
-    Copy-Item $CfgLocalMsu $tempPath -Force
-} else {
-    Write-Log "Downloading MSU..."
-    try {
-        Download-FileSmart -Url $CfgSourceUrl -Dest $tempPath
-    } catch {
-        Write-Log "ERROR: Download failed: $($_.Exception.Message)"
-        Write-Log "Summary: OS: $Summary_OS | Action: Install $KB | Result: Download failed | Reboot: No"
-        exit 20
-    }
-}
-
-Write-Log "MSU ready: $tempPath Size=$((Get-Item $tempPath).Length)"
-
-Write-Log "Install: wusa.exe /quiet /norestart"
-Tail-CBS -Lines 25
-
-$proc = Start-Process -FilePath "wusa.exe" -ArgumentList "`"$tempPath`" /quiet /norestart" -WindowStyle Hidden -PassThru
-$start = Get-Date
-$timeout = [TimeSpan]::FromMinutes([Math]::Max(5, [int]$CfgMaxMinutes))
-
-while (-not $proc.HasExited) {
-    Start-Sleep -Seconds 10
-    if ((Get-Date) - $start -gt $timeout) {
-        try { $proc | Stop-Process -Force } catch {}
-        Write-Log "ERROR: Install timed out after $CfgMaxMinutes minutes."
-        Tail-CBS -Lines 150
-        exit 98
-    }
-}
-
-Write-Log "WUSA Exit Code: $($proc.ExitCode)"
-Tail-CBS -Lines 150
-
-switch ([string]$proc.ExitCode) {
-    "0" {
-        Write-Log "Install OK (WUSA=0)."
-        if (-not $CfgKeepMsu) { try { Remove-Item -Force $tempPath } catch {} }
-        exit 0
-    }
-    "3010" {
-        Write-Log "Install OK, reboot required (3010)."
-        if (-not $CfgKeepMsu) { try { Remove-Item -Force $tempPath } catch {} }
-        exit 0
-    }
-    "2359302" {
-        Write-Log "Not applicable (2359302)."
-        if (-not $CfgKeepMsu) { try { Remove-Item -Force $tempPath } catch {} }
-        exit 32
-    }
-    "13" {
-        if (Test-KBInstalled -KbId $KB) {
-            Write-Log "WUSA=13 but KB detected installed. Treat as already installed."
-            if (-not $CfgKeepMsu) { try { Remove-Item -Force $tempPath } catch {} }
-            exit 10
-        }
-        $roll = Get-LatestRollupFixVersion
-        if ($roll) {
-            Write-Log "WUSA=13; Latest installed RollupFix version: $roll. Treat as not applicable/superseded."
-            if (-not $CfgKeepMsu) { try { Remove-Item -Force $tempPath } catch {} }
-            exit 32
-        }
-        Write-Log "WUSA=13; Treat as install failure."
-        exit 30
-    }
-    default {
-        Write-Log "Install failed with exit code $($proc.ExitCode)."
-        exit 30
-    }
+} finally {
+    Write-Output ''
+    Write-Output '-----------------------------------------'
+    Read-Host 'Press Enter to exit'
 }
