@@ -24,11 +24,16 @@ $LogFile = "$LogDir\WUFullReset.log"
 
 $null = New-Item -ItemType Directory -Path $LogDir -Force
 $warnings = 0
+$warningMessages = [System.Collections.Generic.List[string]]::new()
 
 function Write-Log {
     param([string]$Message, [string]$Level = 'INFO')
     $line = "{0}  [{1}]  {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level.PadRight(4), $Message
     $line | Tee-Object -FilePath $LogFile -Append | Write-Host
+    switch ($Level) {
+        'WARN' { $script:warningMessages.Add("  [WARN] $Message") }
+        'ERR'  { $script:warningMessages.Add("  [ERR]  $Message") }
+    }
 }
 
 function Stop-WUService {
@@ -192,6 +197,12 @@ try {
 } finally {
     Write-Log ("Result: exit $exitCode  | Warnings: $warnings")
     Write-Log "=== WU Full Reset  |  Exit $exitCode ==="
+    switch ($true) {
+        { $warningMessages.Count -gt 0 } {
+            Write-Host "`nIssues during reset:" -ForegroundColor Yellow
+            $warningMessages | ForEach-Object { Write-Host $_ -ForegroundColor Yellow }
+        }
+    }
     Write-Host "`nExit code: $exitCode" -ForegroundColor $(switch ($exitCode) { 0 { 'Green' } 1 { 'Yellow' } default { 'Red' } })
     exit $exitCode
 }
