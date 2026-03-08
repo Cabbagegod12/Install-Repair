@@ -192,5 +192,6 @@ try {
 } finally {
     Write-Log ("Result: exit $exitCode  | Warnings: $warnings")
     Write-Log "=== WU Full Reset  |  Exit $exitCode ==="
+    Write-Host "`nExit code: $exitCode" -ForegroundColor $(switch ($exitCode) { 0 { 'Green' } 1 { 'Yellow' } default { 'Red' } })
     exit $exitCode
 }
