@@ -1,0 +1,208 @@
+#Requires -RunAsAdministrator
+<#
+.SYNOPSIS
+    Full Windows Update stack reset.
+.DESCRIPTION
+    Stops WU-related services, clears all caches, re-registers DLLs,
+    resets BITS and WinSock, then restarts services. More thorough than
+    the partial reset inside "Install KB -Slow - more reliable".
+    Logs to C:\Temp\NinjaKBLogs\WUFullReset.log.
+.NOTES
+    Exit codes:
+        0  - Reset completed successfully
+        1  - One or more steps had non-fatal errors (check log)
+        99 - Fatal error
+#>
+
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue
+$ErrorActionPreference = 'SilentlyContinue'
+
+# ── Config ────────────────────────────────────────────────────────────────────
+$LogDir  = 'C:\Temp\NinjaKBLogs'
+$LogFile = "$LogDir\WUFullReset.log"
+# ─────────────────────────────────────────────────────────────────────────────
+
+$null = New-Item -ItemType Directory -Path $LogDir -Force
+$warnings = 0
+$warningMessages = [System.Collections.Generic.List[string]]::new()
+
+function Write-Log {
+    param([string]$Message, [string]$Level = 'INFO')
+    $line = "{0}  [{1}]  {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level.PadRight(4), $Message
+    $line | Tee-Object -FilePath $LogFile -Append | Write-Host
+    switch ($Level) {
+        'WARN' { $script:warningMessages.Add("  [WARN] $Message") }
+        'ERR'  { $script:warningMessages.Add("  [ERR]  $Message") }
+    }
+}
+
+function Stop-WUService {
+    param([string]$Name)
+    $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    switch ($true) {
+        { $null -eq $svc }                  { Write-Log "Service not found : $Name" 'WARN'; $script:warnings++; return }
+        { $svc.Status -eq 'Stopped' }       { Write-Log "Already stopped   : $Name"; return }
+    }
+    Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
+    $svc.WaitForStatus('Stopped', '00:00:30')
+    Write-Log "Stopped : $Name"
+}
+
+function Start-WUService {
+    param([string]$Name, [string]$StartupType = 'Manual')
+    Set-Service -Name $Name -StartupType $StartupType -ErrorAction SilentlyContinue
+    Start-Service -Name $Name -ErrorAction SilentlyContinue
+    $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    switch ($true) {
+        { $svc.Status -eq 'Running' } { Write-Log "Started : $Name" }
+        default                       { Write-Log "Could not start : $Name" 'WARN'; $script:warnings++ }
+    }
+}
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+$exitCode = 0
+
+try {
+    Write-Log "=== WU Full Reset  |  Started ==="
+    Write-Log ("OS: {0}" -f [System.Environment]::OSVersion.VersionString)
+
+    # ── 1. Stop services ──────────────────────────────────────────────────────
+    Write-Log "--- Stopping services ---"
+    foreach ($svc in @('wuauserv','UsoSvc','WaaSMedicSvc','uhssvc','BITS','CryptSvc','msiserver','TrustedInstaller')) {
+        Stop-WUService $svc
+    }
+
+    # ── 2. Kill any lingering wusa / TiWorker ─────────────────────────────────
+    Write-Log "--- Killing residual processes ---"
+    foreach ($proc in @('wusa','TiWorker','TrustedInstaller')) {
+        Stop-Process -Name $proc -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Seconds 2
+
+    # ── 3. Clear SoftwareDistribution cache ───────────────────────────────────
+    Write-Log "--- Clearing SoftwareDistribution ---"
+    $sdPath = "$env:SystemRoot\SoftwareDistribution"
+    switch ($true) {
+        { Test-Path $sdPath } {
+            Rename-Item $sdPath "$sdPath.bak.$(Get-Date -Format 'yyyyMMdd-HHmmss')" -ErrorAction SilentlyContinue
+            switch ($true) {
+                { Test-Path $sdPath } { Write-Log "Could not rename SoftwareDistribution — may still be locked." 'WARN'; $warnings++ }
+                default               { Write-Log "SoftwareDistribution renamed (backed up)." }
+            }
+        }
+    }
+
+    # ── 4. Clear catroot2 ─────────────────────────────────────────────────────
+    Write-Log "--- Clearing catroot2 ---"
+    $cr2 = "$env:SystemRoot\System32\catroot2"
+    switch ($true) {
+        { Test-Path $cr2 } {
+            Rename-Item $cr2 "$cr2.bak.$(Get-Date -Format 'yyyyMMdd-HHmmss')" -ErrorAction SilentlyContinue
+            switch ($true) {
+                { Test-Path $cr2 } { Write-Log "Could not rename catroot2." 'WARN'; $warnings++ }
+                default            { Write-Log "catroot2 renamed (backed up)." }
+            }
+        }
+    }
+
+    # ── 5. Reset BITS queue ───────────────────────────────────────────────────
+    Write-Log "--- Resetting BITS job queue ---"
+    Get-BitsTransfer -AllUsers -ErrorAction SilentlyContinue | Remove-BitsTransfer -ErrorAction SilentlyContinue
+    Write-Log "BITS queue cleared."
+
+    # ── 6. Reset WinSock & IP stack ───────────────────────────────────────────
+    Write-Log "--- Resetting WinSock / IP stack ---"
+    netsh winsock reset    | Out-File $LogFile -Append
+    netsh int ip reset     | Out-File $LogFile -Append
+    Write-Log "WinSock and IP stack reset."
+
+    # ── 7. Re-register WU DLLs ───────────────────────────────────────────────
+    Write-Log "--- Re-registering WU DLLs ---"
+    $dlls = @(
+        'atl.dll','urlmon.dll','mshtml.dll','shdocvw.dll','browseui.dll',
+        'jscript.dll','vbscript.dll','scrrun.dll','msxml.dll','msxml3.dll',
+        'msxml6.dll','actxprxy.dll','softpub.dll','wintrust.dll','dssenh.dll',
+        'rsaenh.dll','gpkcsp.dll','sccbase.dll','slbcsp.dll','cryptdlg.dll',
+        'oleaut32.dll','ole32.dll','shell32.dll','initpki.dll','wuapi.dll',
+        'wuaueng.dll','wuaueng1.dll','wucltui.dll','wups.dll','wups2.dll',
+        'wuweb.dll','qmgr.dll','qmgrprxy.dll','wucltux.dll','muweb.dll','wuwebv.dll'
+    )
+    foreach ($dll in $dlls) {
+        regsvr32.exe /s $dll
+    }
+    Write-Log "DLL re-registration complete."
+
+    # ── 8. Remove stale WU registry keys ─────────────────────────────────────
+    Write-Log "--- Removing stale WU registry entries ---"
+    $regKeys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RequestedAppCategories',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\OSUpgrade'
+    )
+    foreach ($key in $regKeys) {
+        switch ($true) {
+            { Test-Path $key } {
+                Remove-Item $key -Recurse -Force -ErrorAction SilentlyContinue
+                Write-Log "Removed : $key"
+            }
+        }
+    }
+
+    # ── 9. Reset Windows Update policy overrides (WSUS proxy etc.) ───────────
+    Write-Log "--- Checking WSUS policy overrides ---"
+    $wuPolicyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+    switch ($true) {
+        { Test-Path $wuPolicyKey } {
+            Write-Log "WSUS policy key exists — removing UseWUServer override to allow Microsoft Update." 'WARN'
+            Set-ItemProperty $wuPolicyKey -Name 'UseWUServer' -Value 0 -ErrorAction SilentlyContinue
+            Set-ItemProperty "$wuPolicyKey\AU" -Name 'UseWUServer' -Value 0 -ErrorAction SilentlyContinue
+            Write-Log "UseWUServer set to 0."
+            $warnings++   # flag so caller knows policy was altered
+        }
+        default { Write-Log "No WSUS policy override found — OK." }
+    }
+
+    # ── 10. Restart services ──────────────────────────────────────────────────
+    Write-Log "--- Restarting services ---"
+    Start-WUService 'CryptSvc'      'Automatic'
+    Start-WUService 'BITS'          'Manual'
+    Start-WUService 'msiserver'     'Manual'
+    Start-WUService 'TrustedInstaller' 'Manual'
+    Start-WUService 'wuauserv'      'Manual'
+    Start-WUService 'UsoSvc'        'Manual'
+
+    # ── 11. Force WU re-detection ─────────────────────────────────────────────
+    Write-Log "--- Forcing WU detection cycle ---"
+    wuauclt.exe /resetauthorization /detectnow
+    $usoClient = "$env:SystemRoot\System32\usoclient.exe"
+    switch ($true) {
+        { Test-Path $usoClient } {
+            Start-Process $usoClient -ArgumentList 'StartScan' -NoNewWindow -ErrorAction SilentlyContinue
+            Write-Log "UsoClient StartScan triggered."
+        }
+        default { Write-Log "usoclient.exe not found — skipped." 'WARN' }
+    }
+
+    switch ($true) {
+        { $warnings -gt 0 } {
+            Write-Log "$warnings warning(s) during reset — review log for details." 'WARN'
+            $exitCode = 1
+        }
+        default { Write-Log "Reset completed with no warnings." }
+    }
+
+} catch {
+    Write-Log "Fatal error: $_" 'ERR'
+    $exitCode = 99
+} finally {
+    Write-Log ("Result: exit $exitCode  | Warnings: $warnings")
+    Write-Log "=== WU Full Reset  |  Exit $exitCode ==="
+    switch ($true) {
+        { $warningMessages.Count -gt 0 } {
+            Write-Host "`nIssues during reset:" -ForegroundColor Yellow
+            $warningMessages | ForEach-Object { Write-Host $_ -ForegroundColor Yellow }
+        }
+    }
+    Write-Host "`nExit code: $exitCode" -ForegroundColor $(switch ($exitCode) { 0 { 'Green' } 1 { 'Yellow' } default { 'Red' } })
+    exit $exitCode
+}
