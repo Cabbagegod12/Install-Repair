@@ -1,0 +1,1 @@
+Get-Content "C:\Windows\Logs\DISM\dism.log" | Select-String -Pattern "Error|Failed" | Select-Object -Last 30
