@@ -14,11 +14,11 @@
 # ============================================
 
 # ================== CONFIG (EDIT THESE) ==================
-$CfgKB          = "KB5077181"
+$CfgKB          = "KB5079473"
 
 # Choose ONE of these:
-$CfgLocalMsu    = "C:\KBRepo\Windows11.0-KB5077181-x64.msu"   # leave "" if using URL
-$CfgSourceUrl   = ""                                         # direct .msu URL if not local
+$CfgLocalMsu    = ""   # leave "" if using URL
+$CfgSourceUrl   = "https://catalog.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/db81d709-c552-47ed-a3b9-ba77dfff9972/public/windows11.0-kb5079473-x64_651d0cdb7665e03bb80b4c198784b255081032d2.msuKB5079473"                                         # direct .msu URL if not local
 
 $CfgMaxMinutes  = 45
 $CfgKeepMsu     = $true   # if local, this just keeps the staged copy in C:\Temp
