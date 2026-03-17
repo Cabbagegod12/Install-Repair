@@ -1,0 +1,19 @@
+# Stop services
+Stop-Service wuauserv, bits, cryptsvc -Force
+
+# Clean SoftwareDistribution
+cmd /c "rd /s /q C:\Windows\SoftwareDistribution"
+New-Item -ItemType Directory -Path "C:\Windows\SoftwareDistribution" | Out-Null
+
+# Clean catroot2
+cmd /c "rd /s /q C:\Windows\System32\catroot2"
+New-Item -ItemType Directory -Path "C:\Windows\System32\catroot2" | Out-Null
+
+# Clean any .old folders
+Get-ChildItem "C:\Windows" -Filter "*.old" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem "C:\Windows\System32" -Filter "*.old" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+
+# Restart services
+Start-Service cryptsvc, bits, wuauserv
+
+Write-Output "Done. WU cache cleared."
