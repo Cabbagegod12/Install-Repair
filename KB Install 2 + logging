@@ -95,46 +95,58 @@ function Invoke-Download {
     }
 }
 
-# Async install with live progress bar
+# Synchronous install with background elapsed timer
 function Invoke-Install {
     param($Session, $UpdateColl, $KBLabel)
 
     $installer         = $Session.CreateUpdateInstaller()
     $installer.Updates = $UpdateColl
 
-    Write-Log "Starting async install of $KBLabel..."
-    $job = $installer.BeginInstall($null, $null, $null)
+    Write-Log "Starting install of $KBLabel..."
+
+    $timerJob = Start-Job -ScriptBlock {
+        param($label)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            Start-Sleep -Seconds 5
+            $elapsed = [math]::Round($sw.Elapsed.TotalSeconds)
+            Write-Output "  Still installing $label — ${elapsed}s elapsed"
+        }
+    } -ArgumentList $KBLabel
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-
-    while (-not $job.IsCompleted) {
-        try {
-            $prog    = $job.GetProgress()
-            $pct     = [math]::Min($prog.CurrentUpdatePercentComplete, 100)
-            $elapsed = [math]::Round($sw.Elapsed.TotalSeconds)
-
-            Write-Progress -Id 2 -Activity "Installing $KBLabel — ${elapsed}s elapsed" `
-                           -Status "$pct% complete" `
-                           -PercentComplete $pct
-        } catch {
-            Write-Progress -Id 2 -Activity "Installing $KBLabel" `
-                           -Status "Waiting for installer..." `
-                           -PercentComplete 0
-        }
-        Start-Sleep -Milliseconds 500
+    $instResult = $null
+    try {
+        $instResult = $installer.Install()
+    } finally {
+        $sw.Stop()
+        Stop-Job  $timerJob -ErrorAction SilentlyContinue
+        Receive-Job $timerJob -ErrorAction SilentlyContinue | Write-Output
+        Remove-Job $timerJob -Force -ErrorAction SilentlyContinue
     }
 
-    $sw.Stop()
-    Write-Progress -Id 2 -Activity "Installing $KBLabel" -Completed
-
-    $instResult = $installer.EndInstall($job)
-
     Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss') (took $([math]::Round($sw.Elapsed.TotalSeconds))s)"
+
+    if ($null -eq $instResult) {
+        Write-Log "$KBLabel install returned no result." 'ERROR'
+        return $null
+    }
 
     switch ($instResult.ResultCode) {
         2 { Write-Log "$KBLabel installed successfully." }
         3 { Write-Log "$KBLabel installed with errors."  'WARN'  }
-        4 { Write-Log "$KBLabel installation failed."    'ERROR' }
+        4 {
+            Write-Log "$KBLabel installation failed." 'ERROR'
+            try {
+                $updateResult = $instResult.GetUpdateResult(0)
+                $hresultHex   = "0x$("{0:X8}" -f $updateResult.HResult)"
+                Write-Log   "  Install HResult: $hresultHex" 'ERROR'
+                Write-Output "  Install HResult: $hresultHex"
+                Write-Output "  Check CBS log  : C:\Windows\Logs\CBS\CBS.log"
+            } catch {
+                Write-Log "  Could not retrieve HResult: $_" 'WARN'
+            }
+          }
         5 { Write-Log "$KBLabel installation aborted."   'WARN'  }
         default { Write-Log "$KBLabel result code: $($instResult.ResultCode)" }
     }
