@@ -37,42 +37,44 @@ function Get-FriendlySize {
     return "$([math]::Round($Bytes / 1MB, 1)) MB"
 }
 
-# Async download with live progress bar
+# Synchronous download with background elapsed timer
 function Invoke-Download {
     param($Session, $UpdateColl, $KBLabel, $SizeStr)
 
     $downloader         = $Session.CreateUpdateDownloader()
     $downloader.Updates = $UpdateColl
 
-    Write-Log "Starting async download of $KBLabel..."
-    $job = $downloader.BeginDownload($null, $null, $null)
+    Write-Log "Starting download of $KBLabel..."
+
+    # Spin up a background job just to print elapsed time every 5s
+    $timerJob = Start-Job -ScriptBlock {
+        param($label, $size)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            Start-Sleep -Seconds 5
+            $elapsed = [math]::Round($sw.Elapsed.TotalSeconds)
+            $msg = if ($size) { "  Still downloading $label ($size) — ${elapsed}s elapsed" }
+                   else       { "  Still downloading $label — ${elapsed}s elapsed" }
+            Write-Output $msg
+        }
+    } -ArgumentList $KBLabel, $SizeStr
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-
-    while (-not $job.IsCompleted) {
-        try {
-            $prog    = $job.GetProgress()
-            $pct     = [math]::Min($prog.TotalPercent, 100)
-            $elapsed = [math]::Round($sw.Elapsed.TotalSeconds)
-            $status  = if ($SizeStr) { "Downloading $KBLabel ($SizeStr) — ${elapsed}s elapsed" }
-                       else          { "Downloading $KBLabel — ${elapsed}s elapsed" }
-
-            Write-Progress -Id 1 -Activity $status `
-                           -Status "$pct% complete" `
-                           -PercentComplete $pct
-        } catch {
-            # Progress not yet available — just show indeterminate
-            Write-Progress -Id 1 -Activity "Downloading $KBLabel" `
-                           -Status "Waiting for download to start..." `
-                           -PercentComplete 0
-        }
-        Start-Sleep -Milliseconds 500
+    $dlResult = $null
+    try {
+        $dlResult = $downloader.Download()
+    } finally {
+        $sw.Stop()
+        Stop-Job  $timerJob -ErrorAction SilentlyContinue
+        # Flush any pending timer output
+        Receive-Job $timerJob -ErrorAction SilentlyContinue | Write-Output
+        Remove-Job $timerJob -Force -ErrorAction SilentlyContinue
     }
 
-    $sw.Stop()
-    Write-Progress -Id 1 -Activity "Downloading $KBLabel" -Completed
-
-    $dlResult = $downloader.EndDownload($job)
+    if ($null -eq $dlResult) {
+        Write-Log "$KBLabel download returned no result." 'ERROR'
+        return $false
+    }
 
     if ($dlResult.ResultCode -eq 2) {
         Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss') (took $([math]::Round($sw.Elapsed.TotalSeconds))s)"
@@ -82,11 +84,11 @@ function Invoke-Download {
         Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss')"
         Write-Log "$KBLabel download result code: $($dlResult.ResultCode)" 'ERROR'
 
-        # Try to surface per-update error
         try {
             $updateResult = $dlResult.GetUpdateResult(0)
-            Write-Log "  Update HResult: 0x$("{0:X8}" -f $updateResult.HResult)" 'ERROR'
-            Write-Output "  Download HResult: 0x$("{0:X8}" -f $updateResult.HResult)"
+            $hresultHex   = "0x$("{0:X8}" -f $updateResult.HResult)"
+            Write-Log   "  Update HResult: $hresultHex" 'ERROR'
+            Write-Output "  Download HResult: $hresultHex"
         } catch {}
 
         return $false
