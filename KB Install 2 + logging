@@ -1,0 +1,308 @@
+# Windows Update - Target Specific KB
+# Run as Administrator
+# Usage: .\install-kb.ps1 -KB KB5077181
+#        .\install-kb.ps1 -KB KB5077181 -Version 25H2
+
+param(
+    [Parameter(Mandatory=$false)]
+    [string]$KB,
+    [Parameter(Mandatory=$false)]
+    [string]$Version
+)
+
+$LogDir  = 'C:\Temp\WULogs'
+$LogFile = "$LogDir\WU_$(Get-Date -Format 'yyyy-MM-dd_HH-mm-ss').log"
+
+if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir | Out-Null }
+
+function Write-Log {
+    param(
+        [string]$Message,
+        [ValidateSet('INFO','WARN','ERROR')][string]$Level = 'INFO'
+    )
+    $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $line = "[$timestamp] [$Level] $Message"
+    Add-Content -Path $LogFile -Value $line
+    switch ($Level) {
+        'WARN'  { Write-Warning $Message }
+        'ERROR' { Write-Warning $Message }
+        default { Write-Output  $Message }
+    }
+}
+
+function Get-FriendlySize {
+    param([long]$Bytes)
+    if ($Bytes -le 0 -or $Bytes -gt 10GB) { return '' }
+    if ($Bytes -gt 1GB) { return "$([math]::Round($Bytes / 1GB, 1)) GB" }
+    return "$([math]::Round($Bytes / 1MB, 1)) MB"
+}
+
+# Async download with live progress bar
+function Invoke-Download {
+    param($Session, $UpdateColl, $KBLabel, $SizeStr)
+
+    $downloader         = $Session.CreateUpdateDownloader()
+    $downloader.Updates = $UpdateColl
+
+    Write-Log "Starting async download of $KBLabel..."
+    $job = $downloader.BeginDownload($null, $null, $null)
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+    while (-not $job.IsCompleted) {
+        try {
+            $prog    = $job.GetProgress()
+            $pct     = [math]::Min($prog.TotalPercent, 100)
+            $elapsed = [math]::Round($sw.Elapsed.TotalSeconds)
+            $status  = if ($SizeStr) { "Downloading $KBLabel ($SizeStr) — ${elapsed}s elapsed" }
+                       else          { "Downloading $KBLabel — ${elapsed}s elapsed" }
+
+            Write-Progress -Id 1 -Activity $status `
+                           -Status "$pct% complete" `
+                           -PercentComplete $pct
+        } catch {
+            # Progress not yet available — just show indeterminate
+            Write-Progress -Id 1 -Activity "Downloading $KBLabel" `
+                           -Status "Waiting for download to start..." `
+                           -PercentComplete 0
+        }
+        Start-Sleep -Milliseconds 500
+    }
+
+    $sw.Stop()
+    Write-Progress -Id 1 -Activity "Downloading $KBLabel" -Completed
+
+    $dlResult = $downloader.EndDownload($job)
+
+    if ($dlResult.ResultCode -eq 2) {
+        Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss') (took $([math]::Round($sw.Elapsed.TotalSeconds))s)"
+        Write-Log "$KBLabel downloaded successfully in $([math]::Round($sw.Elapsed.TotalSeconds)) seconds."
+        return $true
+    } else {
+        Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss')"
+        Write-Log "$KBLabel download result code: $($dlResult.ResultCode)" 'ERROR'
+
+        # Try to surface per-update error
+        try {
+            $updateResult = $dlResult.GetUpdateResult(0)
+            Write-Log "  Update HResult: 0x$("{0:X8}" -f $updateResult.HResult)" 'ERROR'
+            Write-Output "  Download HResult: 0x$("{0:X8}" -f $updateResult.HResult)"
+        } catch {}
+
+        return $false
+    }
+}
+
+# Async install with live progress bar
+function Invoke-Install {
+    param($Session, $UpdateColl, $KBLabel)
+
+    $installer         = $Session.CreateUpdateInstaller()
+    $installer.Updates = $UpdateColl
+
+    Write-Log "Starting async install of $KBLabel..."
+    $job = $installer.BeginInstall($null, $null, $null)
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+    while (-not $job.IsCompleted) {
+        try {
+            $prog    = $job.GetProgress()
+            $pct     = [math]::Min($prog.CurrentUpdatePercentComplete, 100)
+            $elapsed = [math]::Round($sw.Elapsed.TotalSeconds)
+
+            Write-Progress -Id 2 -Activity "Installing $KBLabel — ${elapsed}s elapsed" `
+                           -Status "$pct% complete" `
+                           -PercentComplete $pct
+        } catch {
+            Write-Progress -Id 2 -Activity "Installing $KBLabel" `
+                           -Status "Waiting for installer..." `
+                           -PercentComplete 0
+        }
+        Start-Sleep -Milliseconds 500
+    }
+
+    $sw.Stop()
+    Write-Progress -Id 2 -Activity "Installing $KBLabel" -Completed
+
+    $instResult = $installer.EndInstall($job)
+
+    Write-Output "  Finished: $(Get-Date -Format 'HH:mm:ss') (took $([math]::Round($sw.Elapsed.TotalSeconds))s)"
+
+    switch ($instResult.ResultCode) {
+        2 { Write-Log "$KBLabel installed successfully." }
+        3 { Write-Log "$KBLabel installed with errors."  'WARN'  }
+        4 { Write-Log "$KBLabel installation failed."    'ERROR' }
+        5 { Write-Log "$KBLabel installation aborted."   'WARN'  }
+        default { Write-Log "$KBLabel result code: $($instResult.ResultCode)" }
+    }
+
+    if ($instResult.RebootRequired) {
+        Write-Log "$KBLabel - Reboot required to complete installation." 'WARN'
+    }
+
+    return $instResult
+}
+
+try {
+
+    if (-not $KB) {
+        $KB = Read-Host 'Enter KB number to install (e.g. KB5077181 or 5077181)'
+    }
+
+    $KB       = $KB.Trim()
+    $KBNumber = $KB -replace '^KB', ''
+    $KBLabel  = "KB$KBNumber"
+
+    Write-Log '-------------------------------------------'
+    if ($Version) {
+        Write-Log "Targeting: $KBLabel [Version filter: $Version]"
+    } else {
+        Write-Log "Targeting: $KBLabel"
+    }
+    Write-Log "Log file: $LogFile"
+
+    Write-Output ''
+    Write-Output "Searching Windows Update for $KBLabel..."
+    Write-Log 'Searching Windows Update...'
+
+    $session  = New-Object -ComObject Microsoft.Update.Session
+    $searcher = $session.CreateUpdateSearcher()
+    $result   = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+
+    $matches = @()
+    for ($i = 0; $i -lt $result.Updates.Count; $i++) {
+        $u = $result.Updates.Item($i)
+        if ($u.KBArticleIDs -contains $KBNumber) {
+            $matches += $u
+        }
+    }
+
+    if ($matches.Count -eq 0) {
+        $already = Get-HotFix -Id $KBLabel -ErrorAction SilentlyContinue
+        if ($already) {
+            Write-Log "$KBLabel is already installed on this system." 'WARN'
+        } else {
+            Write-Log "$KBLabel was not found in pending Windows Updates." 'WARN'
+            Write-Log 'It may not apply to this Windows version/architecture, or may require other updates first.' 'WARN'
+        }
+
+    } else {
+
+        $match = $null
+
+        if ($Version) {
+            $filtered = $matches | Where-Object { $_.Title -match [regex]::Escape($Version) }
+            if ($filtered.Count -eq 0) {
+                Write-Log "$KBLabel found but no match for version '$Version'." 'WARN'
+                Write-Output ''
+                Write-Output 'Available versions:'
+                Write-Output ''
+                $matches | ForEach-Object { Write-Output "  - $($_.Title)" }
+                Write-Output ''
+                Write-Output 'Re-run without -Version to pick manually, or adjust your version string.'
+            } else {
+                $match = $filtered[0]
+                if ($filtered.Count -gt 1) {
+                    Write-Log "Multiple matches for version '$Version' - using first result." 'WARN'
+                }
+            }
+
+        } elseif ($matches.Count -gt 1) {
+            Write-Output ''
+            Write-Output "Multiple versions of $KBLabel found:"
+            Write-Output ''
+            for ($i = 0; $i -lt $matches.Count; $i++) {
+                $sz = Get-FriendlySize $matches[$i].MaxDownloadSize
+                if ($sz) {
+                    Write-Output "  [$($i+1)] $($matches[$i].Title)  ($sz)"
+                } else {
+                    Write-Output "  [$($i+1)] $($matches[$i].Title)"
+                }
+                Write-Log "Available: [$($i+1)] $($matches[$i].Title)"
+            }
+            Write-Output ''
+            $pick = Read-Host 'Enter number to install (or Q to quit)'
+
+            if ($pick -match '^[Qq]$') {
+                Write-Log 'User aborted.' 'WARN'
+            } else {
+                $pickIndex = [int]$pick - 1
+                if ($pickIndex -ge 0 -and $pickIndex -lt $matches.Count) {
+                    $match = $matches[$pickIndex]
+                } else {
+                    Write-Log 'Invalid selection.' 'ERROR'
+                }
+            }
+
+        } else {
+            $match = $matches[0]
+        }
+
+        if ($match) {
+
+            $sizeStr = Get-FriendlySize $match.MaxDownloadSize
+
+            Write-Output ''
+            Write-Output 'Update selected:'
+            Write-Output ''
+            Write-Output "  KB      : $KBLabel"
+            Write-Output "  Title   : $($match.Title)"
+            if ($sizeStr) {
+                Write-Output "  Size    : $sizeStr"
+            } else {
+                Write-Output '  Size    : Not reported by Windows Update'
+            }
+            if ($match.MsrcSeverity) {
+                Write-Output "  Severity: $($match.MsrcSeverity)"
+            }
+            if ($match.EulaAccepted -eq $false) {
+                Write-Output '  EULA    : Requires acceptance (will be accepted automatically)'
+            }
+            Write-Output ''
+
+            Write-Log "Selected: $($match.Title) ($sizeStr)"
+
+            $confirm = Read-Host 'Download and install? (Y/N)'
+            if ($confirm -ne 'Y') {
+                Write-Log 'User aborted.' 'WARN'
+            } else {
+
+                if ($match.EulaAccepted -eq $false) {
+                    Write-Output '  Accepting license terms...'
+                    $match.AcceptEula()
+                    Write-Log 'EULA accepted.'
+                }
+
+                $updateColl = New-Object -ComObject Microsoft.Update.UpdateColl
+                $updateColl.Add($match) | Out-Null
+
+                # --- Download ---
+                Write-Output ''
+                Write-Output "Downloading $KBLabel$(if ($sizeStr) { " ($sizeStr)" })..."
+                Write-Output "  Started : $(Get-Date -Format 'HH:mm:ss')"
+
+                $downloadOk = Invoke-Download -Session $session -UpdateColl $updateColl -KBLabel $KBLabel -SizeStr $sizeStr
+
+                # --- Install ---
+                if ($downloadOk) {
+                    Write-Output ''
+                    Write-Output "Installing $KBLabel..."
+                    Write-Output "  Started : $(Get-Date -Format 'HH:mm:ss')"
+
+                    Invoke-Install -Session $session -UpdateColl $updateColl -KBLabel $KBLabel | Out-Null
+                }
+            }
+        }
+    }
+
+    Write-Log "Full log saved to: $LogFile"
+
+} catch {
+    Write-Log "Unexpected error: $_" 'ERROR'
+
+} finally {
+    Write-Output ''
+    Write-Output '-----------------------------------------'
+    Read-Host 'Press Enter to exit'
+}
