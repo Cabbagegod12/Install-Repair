@@ -1,1 +1,1 @@
-Get-DiskImage | Dismount-DiskImage
+Get-Volume -DriveLetter D | Get-DiskImage | Dismount-DiskImage
