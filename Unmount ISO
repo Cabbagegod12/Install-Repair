@@ -1,0 +1,1 @@
+Get-DiskImage | Dismount-DiskImage
