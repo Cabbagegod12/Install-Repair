@@ -1,0 +1,1 @@
+Get-ComputerInfo | Select OsName, OsVersion, WindowsVersion, OsBuildNumber
