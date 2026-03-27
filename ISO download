@@ -1,4 +1,4 @@
-$isoUrl = ""
+$isoUrl = "https://software.download.prss.microsoft.com/dbazure/Win11_25H2_EnglishInternational_x64_v2.iso?t=b18f26d4-0be3-49cc-8e5e-d52b40eb619b&P1=1774703095&P2=601&P3=2&P4=ZRctgRq03nmMq8bb3pls9R%2fAIKSDX0dzK6ginULahuMc%2fOXeBeOmKfjMDkCCGt8dc%2fjuVp06hCGbDlN5QRHU06GOMRc9Jd8BBFgJ3yXWkarAUFukq0cKwMIkVklO8bG35jB0k62mxJwtv1G5X%2bAMeWQxGMUq1CB%2b2Hh6VktEK%2bSF3vo6mQ9lGCKRgN5BY1X1zne4YSHZY00%2fgLSWM779aRiDT%2bU2qipXCKmt6BZUp38ZeP4MDDZCZE4AmoRg7hnUff%2br1Og8fuED5TM0iYTWkrCNT2Jf6Ura8zmMJzx20Bv7utxons%2fWiunogLl2IJfUtE%2fDPAodTRT3r2TTkdwIbA%3d%3d"
 $isoPath = "C:\Windows\Temp\Windows.iso"
 
 Start-BitsTransfer -Source $isoUrl -Destination $isoPath
