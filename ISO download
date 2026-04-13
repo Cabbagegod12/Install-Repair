@@ -1,4 +1,4 @@
-$isoUrl = "https://software.download.prss.microsoft.com/dbazure/Win11_25H2_EnglishInternational_x64_v2.iso?t=b87ffeac-05a7-4da3-858a-12b7e6a042b4&P1=1775639017&P2=601&P3=2&P4=MPBvdAw65Xs5XQsOrzjRMcgrbBRf6qmJSJZdO7hk5wG1ObpcHR7MBsEuNM%2flchD1s2znacP8JqXe5Sforpj9hlVVLDG66SGoIsKHoDH4dK4Va7YFwC51YqXtCqgCYUxKRcpr4h4RBnlFga%2bmN5ei6CgAfJcWTY0h9CwjBxk%2fIL2B9Hoczd5IJyLEfPqCkYmHsD8EiPnyUGmLUgtE0i6OwuCQjQiPXCDDeX531F6b4JCE0b2jRaLrynAail2ribAwELTLo6PWUEcsqKGKsb65CsGA4TwlqwytMUUP%2bVDipg0nIftknrEwLvZm2z2SU60jE5raDmGC7XC2FALbXSjjVg%3d%3d"
+$isoUrl = "https://software.download.prss.microsoft.com/dbazure/Win11_25H2_EnglishInternational_x64_v2.iso?t=b1cc77d2-7f3a-4ecd-b238-337515c2bcb7&P1=1776155491&P2=601&P3=2&P4=jyzYyoSQTfbNpT%2f6klKCpNxnlsjaLFOPF%2fHtbeqUIN%2bkC1F7zyhhA4Fo9rO3Xana%2fD%2fcKUnqg11haJE5xJPmNDlsIleGni%2bjjh4yV004F7DxNB92NtQnc2BFpP696q89YnlCFmn%2f5rqB31EUXjByLG8UwxTh2pRSrHDYpE2VHsszjGoiGC%2fjoMGmoPjaUXHM3HOWD2jJ9odyLRKdzm2S8gT092rfFdI7CNzXzJR4Zmzs1T5NRnrYeXrDtyPXLzqnyze6WgrNvXinJMhEkQTNLBy9%2fakD5cP%2buGDIAzdZDBxs3Kyydjr6kSTgE0CGDaZYRCUY9auIIB61zOsbmTSg7w%3d%3d"
 $isoPath = "C:\Windows\Temp\Windows.iso"
 
 Start-BitsTransfer -Source $isoUrl -Destination $isoPath
