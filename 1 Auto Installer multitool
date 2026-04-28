@@ -97,7 +97,7 @@ if ($RunRepair) {
     # /skipeula      — auto-accept EULA
     # /auto upgrade  — in-place upgrade, keep files and apps
     # /copylogs      — copy setup logs to FixFolder on completion
-    $AssistantArgs = "/quietinstall /skipeula /auto upgrade /copylogs `"$FixFolder`""
+    $AssistantArgs = "/quietinstall /skipeula /auto upgrade /copylogs `"$FixFolder`" /norestart"
 
     $AssistantProc = Start-Process `
         -FilePath $AssistantPath `
@@ -108,7 +108,7 @@ if ($RunRepair) {
         -PassThru
 
     Write-Log "Installation Assistant launched (PID $($AssistantProc.Id)) — upgrade running silently in background"
-    Write-Log "The machine will restart automatically when ready. Check logs in $FixFolder post-restart."
+    Write-Log "The machine will pend a restart. Check logs in $FixFolder post-restart."
 }
 
 # =============================================
