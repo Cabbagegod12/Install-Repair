@@ -1,0 +1,172 @@
+#Requires -RunAsAdministrator
+# =============================================
+# MSP Windows Update Repair Tool
+# Output: C:\Windows\Temp\WindowsUpdateFix\
+# =============================================
+
+# --- URLs ---
+$MCTUrl       = "https://go.microsoft.com/fwlink/?linkid=2156295"   # Win11 Media Creation Tool
+$AssistantUrl = "https://go.microsoft.com/fwlink/?linkid=2171764"   # Win11 Installation Assistant
+
+# --- Setup paths ---
+$FixFolder  = "C:\Windows\Temp\WindowsUpdateFix"
+if (-not (Test-Path $FixFolder)) { New-Item -Path $FixFolder -ItemType Directory -Force | Out-Null }
+$Date       = Get-Date -Format "yyyyMMdd_HHmmss"
+$LogFile    = Join-Path $FixFolder "WU_Repair_$Date.log"
+$Transcript = Join-Path $FixFolder "WU_Transcript_$Date.log"
+
+Start-Transcript -Path $Transcript -Force | Out-Null
+
+function Write-Log {
+    param([string]$Msg, [string]$Level = "INFO")
+    $Line  = "$((Get-Date).ToString('HH:mm:ss')) [$Level] $Msg"
+    $Color = switch ($Level) { "WARN" { "Yellow" } "ERROR" { "Red" } default { "White" } }
+    $Line | Out-File $LogFile -Append
+    Write-Host $Line -ForegroundColor $Color
+}
+
+# --- Interactive prompts ---
+Write-Host "`n=== MSP Windows Update Repair Tool ===" -ForegroundColor Cyan
+Write-Host "Output folder: $FixFolder`n" -ForegroundColor Gray
+
+$UseISO     = (Read-Host "Use Media Creation Tool (ISO-based in-place upgrade)?   [Y/N]  Default: N (Installation Assistant)") -match '^[Yy]$'
+$RunDISM    = (Read-Host "Run DISM RestoreHealth first?                            [Y/N]  Default: Y") -notmatch '^[Nn]$'
+$ClearCache = (Read-Host "Clear Windows Update cache (SoftwareDistribution/catroot2)? [Y/N]  Default: Y") -notmatch '^[Nn]$'
+
+Write-Host "`nStarting in 3 seconds..." -ForegroundColor Cyan
+Start-Sleep 3
+
+# --- DISM ---
+if ($RunDISM) {
+    Write-Log "Running DISM RestoreHealth..."
+    $DISMOut = & dism.exe /Online /Cleanup-Image /RestoreHealth 2>&1
+    $DISMOut | Out-File $LogFile -Append
+    if ($LASTEXITCODE -eq 0) { Write-Log "DISM completed OK" }
+    else                     { Write-Log "DISM exited with code $LASTEXITCODE" "WARN" }
+}
+
+# --- Clear WU cache ---
+if ($ClearCache) {
+    Write-Log "Stopping WU-related services..."
+    'wuauserv','bits','cryptsvc','msiserver' | ForEach-Object {
+        Stop-Service $_ -Force -ErrorAction SilentlyContinue
+    }
+    Write-Log "Clearing SoftwareDistribution and catroot2..."
+    Remove-Item "C:\Windows\SoftwareDistribution" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item "C:\Windows\System32\catroot2"     -Recurse -Force -ErrorAction SilentlyContinue
+
+    Write-Log "Restarting services..."
+    'wuauserv','bits','cryptsvc' | ForEach-Object {
+        Start-Service $_ -ErrorAction SilentlyContinue
+    }
+    Write-Log "Cache cleared"
+}
+
+# --- Main repair ---
+if ($UseISO) {
+
+    # Detect installed edition + language to pass to MCT
+    # MCT will refuse to create media that doesn't match the installed edition
+    $InstalledEdition = (Get-WindowsEdition -Online).Edition
+    $MCTEdition = switch -Wildcard ($InstalledEdition) {
+        "*Enterprise*" { "Enterprise" }
+        "*Home*"       { "Home"       }
+        default        { "Pro"        }
+    }
+    $LangCode = try { (Get-WinUserLanguageList)[0].LanguageTag } catch { "en-US" }
+    Write-Log "Detected edition: $InstalledEdition → MCT edition: $MCTEdition | Language: $LangCode"
+
+    # Download MCT
+    $MCTPath = Join-Path $FixFolder "MediaCreationTool.exe"
+    $ISOPath = Join-Path $FixFolder "Win11_Repair.iso"
+
+    Write-Log "Downloading Media Creation Tool..."
+    try {
+        Invoke-WebRequest -Uri $MCTUrl -OutFile $MCTPath -UseBasicParsing -TimeoutSec 120
+        Write-Log "MCT downloaded ($([math]::Round((Get-Item $MCTPath).Length / 1MB, 1)) MB)"
+    } catch {
+        Write-Log "MCT download failed: $($_.Exception.Message)" "ERROR"
+        Stop-Transcript | Out-Null; exit 1
+    }
+
+    # Create ISO silently via MCT
+    # Note: MCT silent switches are community-documented, not officially published by Microsoft.
+    # On some MCT versions a small progress window may still appear briefly — this is expected.
+    Write-Log "Creating ISO via MCT — this can take 10–30 min depending on connection speed..."
+    $MCTArgs = "/Quiet /Eula Accept /Retail /MediaArch x64 /MediaLangCode $LangCode /MediaEdition $MCTEdition /MediaType ISO /MediaLocation `"$ISOPath`""
+    $MCTProc = Start-Process -FilePath $MCTPath -ArgumentList $MCTArgs -PassThru -NoNewWindow
+    $MCTProc.WaitForExit()
+
+    if (-not (Test-Path $ISOPath)) {
+        Write-Log "ISO not found after MCT exit (code $($MCTProc.ExitCode)) — MCT may have failed or shown a UI prompt" "ERROR"
+        Stop-Transcript | Out-Null; exit 1
+    }
+    Write-Log "ISO ready: $([math]::Round((Get-Item $ISOPath).Length / 1GB, 2)) GB"
+
+    # Mount, run setup, always dismount
+    $MountedImage = $null
+    try {
+        Write-Log "Mounting ISO..."
+        $MountedImage = Mount-DiskImage -ImagePath $ISOPath -PassThru
+        $DriveLetter  = ($MountedImage | Get-Volume).DriveLetter + ":\"
+        Write-Log "Mounted at $DriveLetter"
+
+        $SetupExe = Join-Path $DriveLetter "setup.exe"
+        if (-not (Test-Path $SetupExe)) { throw "setup.exe not found on mounted ISO" }
+
+        # /quiet requires /compat IgnoreWarning; /DynamicUpdate Disable keeps it predictable
+        $SetupArgs = "/auto upgrade /quiet /compat IgnoreWarning /ShowOOBE None /NoRestartUI /DynamicUpdate Disable"
+        Write-Log "Starting in-place upgrade..."
+        $SetupProc = Start-Process -FilePath $SetupExe -ArgumentList $SetupArgs -PassThru -NoNewWindow
+
+        # Poll until exit or 90-min timeout (setup spawns children; WaitForExit on parent only)
+        $TimeoutSec = 5400
+        $Elapsed    = 0
+        while (-not $SetupProc.HasExited -and $Elapsed -lt $TimeoutSec) {
+            Start-Sleep 30
+            $Elapsed += 30
+            Write-Log "Upgrade running... ($([math]::Round($Elapsed / 60, 0)) min elapsed)"
+        }
+
+        if ($SetupProc.HasExited) {
+            Write-Log "setup.exe exited — code: $($SetupProc.ExitCode)"
+            if ($SetupProc.ExitCode -ne 0) {
+                Write-Log "Non-zero exit. Check: C:`$WINDOWS.~BT\Sources\Panther\setupact.log" "WARN"
+            }
+        } else {
+            Write-Log "Timed out waiting for setup — upgrade may still be running in background" "WARN"
+        }
+
+    } catch {
+        Write-Log "Error during ISO/setup phase: $($_.Exception.Message)" "ERROR"
+    } finally {
+        if ($MountedImage) {
+            Write-Log "Dismounting ISO..."
+            Dismount-DiskImage -ImagePath $ISOPath | Out-Null
+            Write-Log "ISO dismounted"
+        }
+    }
+
+} else {
+
+    # --- Installation Assistant (simpler, no ISO needed) ---
+    $AssistantPath = Join-Path $FixFolder "WinInstallAssistant.exe"
+
+    Write-Log "Downloading Installation Assistant..."
+    try {
+        Invoke-WebRequest -Uri $AssistantUrl -OutFile $AssistantPath -UseBasicParsing -TimeoutSec 120
+        Write-Log "Downloaded ($([math]::Round((Get-Item $AssistantPath).Length / 1MB, 1)) MB)"
+    } catch {
+        Write-Log "Download failed: $($_.Exception.Message)" "ERROR"
+        Stop-Transcript | Out-Null; exit 1
+    }
+
+    Write-Log "Launching Installation Assistant (silent)..."
+    # /quietinstall suppresses UI; /skipeula accepts EULA; /copylogs copies setup logs to FixFolder
+    $AssistantArgs = "/quietinstall /skipeula /auto upgrade /copylogs `"$FixFolder`""
+    Start-Process -FilePath $AssistantPath -ArgumentList $AssistantArgs -NoNewWindow -Wait
+    Write-Log "Installation Assistant finished — system may restart automatically"
+}
+
+Write-Log "Done. Repair log: $LogFile | Transcript: $Transcript"
+Stop-Transcript | Out-Null
