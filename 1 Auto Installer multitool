@@ -1,6 +1,5 @@
-#Requires -RunAsAdministrator
 # =============================================
-# MSP Windows Update Repair Tool
+# MAXIMUS Windows Update Repair Tool
 # Output: C:\Windows\Temp\WindowsUpdateFix\
 # =============================================
 
