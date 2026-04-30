@@ -3,9 +3,6 @@
 # Output: C:\Windows\Temp\WindowsUpdateFix\
 # =============================================
 
-# --- URLs ---
-$AssistantUrl = "https://go.microsoft.com/fwlink/?linkid=2171764"
-
 # =============================================
 # PROMPTS
 # =============================================
@@ -13,13 +10,13 @@ Write-Host "`n=== MSP Windows Update Repair Tool ===" -ForegroundColor Cyan
 
 $RunDISM    = (Read-Host "Run DISM RestoreHealth first?                                [Y/N]  Default: Y") -notmatch '^[Nn]$'
 $ClearCache = (Read-Host "Clear WU cache (SoftwareDistribution/catroot2)?             [Y/N]  Default: Y") -notmatch '^[Nn]$'
-$RunRepair  = (Read-Host "Run in-place upgrade via Installation Assistant?             [Y/N]  Default: Y") -notmatch '^[Nn]$'
+$RunRepair  = (Read-Host "Run in-place upgrade via ISO?                                [Y/N]  Default: Y") -notmatch '^[Nn]$'
 
 Write-Host "`nAll options collected. Starting in 3 seconds..." -ForegroundColor Cyan
 Start-Sleep 3
 
 # =============================================
-# SETUP 
+# SETUP
 # =============================================
 $FixFolder  = "C:\Windows\Temp\WindowsUpdateFix"
 if (-not (Test-Path $FixFolder)) { New-Item -Path $FixFolder -ItemType Directory -Force | Out-Null }
@@ -74,43 +71,67 @@ if ($ClearCache) {
 }
 
 # =============================================
-# STEP 3 — In-place upgrade via Installation Assistant
+# STEP 3 — In-place upgrade via mounted ISO
 # =============================================
 if ($RunRepair) {
-    $AssistantPath  = Join-Path $FixFolder "WinInstallAssistant.exe"
-    $AssistantStdOut = Join-Path $FixFolder "assistant_stdout.log"
-    $AssistantStdErr = Join-Path $FixFolder "assistant_stderr.log"
+    $ISOPath     = "C:\Windows\Temp\Windows.iso"
+    $SetupStdOut = Join-Path $FixFolder "setup_stdout.log"
+    $SetupStdErr = Join-Path $FixFolder "setup_stderr.log"
 
-    Write-Log "Downloading Installation Assistant..."
-    try {
-        Invoke-WebRequest -Uri $AssistantUrl -OutFile $AssistantPath -UseBasicParsing -TimeoutSec 120
-        Write-Log "Downloaded ($([math]::Round((Get-Item $AssistantPath).Length / 1MB, 1)) MB)"
-    } catch {
-        Write-Log "Download failed: $($_.Exception.Message)" "ERROR"
+    if (-not (Test-Path $ISOPath)) {
+        Write-Log "ISO not found at $ISOPath" "ERROR"
         Stop-Transcript | Out-Null
         exit 1
     }
 
-    Write-Log "Launching Installation Assistant silently..."
-    # /quietinstall  — suppress UI
-    # /skipeula      — auto-accept EULA
-    # /auto upgrade  — in-place upgrade, keep files and apps
-    # /copylogs      — copy setup logs to FixFolder on completion
-    $AssistantArgs = "/quietinstall /skipeula /auto upgrade /copylogs `"$FixFolder`" /norestart"
+    Write-Log "Mounting ISO: $ISOPath"
+    try {
+        $Mount       = Mount-DiskImage -ImagePath $ISOPath -PassThru -ErrorAction Stop
+        $DriveLetter = ($Mount | Get-Volume).DriveLetter
+        Write-Log "ISO mounted at ${DriveLetter}:"
+    } catch {
+        Write-Log "Failed to mount ISO: $($_.Exception.Message)" "ERROR"
+        Stop-Transcript | Out-Null
+        exit 1
+    }
 
-    $AssistantProc = Start-Process `
-        -FilePath $AssistantPath `
-        -ArgumentList $AssistantArgs `
-        -WindowStyle Hidden `
-        -RedirectStandardOutput $AssistantStdOut `
-        -RedirectStandardError  $AssistantStdErr `
-        -PassThru
+    $SetupExe = "${DriveLetter}:\setup.exe"
+    if (-not (Test-Path $SetupExe)) {
+        Write-Log "setup.exe not found on mounted ISO" "ERROR"
+        Dismount-DiskImage -ImagePath $ISOPath | Out-Null
+        Stop-Transcript | Out-Null
+        exit 1
+    }
 
-    Write-Log "Installation Assistant launched (PID $($AssistantProc.Id)) — upgrade running silently in background"
-    Write-Log "The machine will pend a restart. Check logs in $FixFolder post-restart."
+    # /auto upgrade        — keep files and apps
+    # /quiet               — no UI
+    # /eula accept         — auto-accept EULA
+    # /copylogs            — copy setup logs to FixFolder post-upgrade
+    # /norestart           — suppress automatic restart
+    $SetupArgs = "/auto upgrade /quiet /eula accept /copylogs `"$FixFolder`" /norestart"
+
+    Write-Log "Launching setup.exe silently (this will take a while)..."
+    $SetupProc = Start-Process `
+        -FilePath       $SetupExe `
+        -ArgumentList   $SetupArgs `
+        -WindowStyle    Hidden `
+        -RedirectStandardOutput $SetupStdOut `
+        -RedirectStandardError  $SetupStdErr `
+        -PassThru `
+        -Wait
+
+    Write-Log "setup.exe exited with code $($SetupProc.ExitCode)"
+    if ($SetupProc.ExitCode -notin @(0, 3010)) {
+        Write-Log "Upgrade may have failed — check $FixFolder\*.log and C:\`$WINDOWS.~BT\Sources\Panther\" "WARN"
+    }
+
+    Write-Log "Dismounting ISO..."
+    Dismount-DiskImage -ImagePath $ISOPath | Out-Null
+    Write-Log "ISO dismounted. Reboot pending."
 }
 
 # =============================================
 # DONE
 # =============================================
 Write-Log "Script complete. Logs: $FixFolder"
+Stop-Transcript | Out-Null
