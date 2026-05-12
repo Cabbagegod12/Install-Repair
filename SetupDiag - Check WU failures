@@ -118,3 +118,37 @@ Translate-Errors -Label "WindowsUpdate.log" -MatchResults $wuFaults
 $CBSLog = "C:\Windows\Logs\CBS\CBS.log"
 $cbsFaults = Select-String -Path $CBSLog -Pattern "error|fail" -CaseSensitive:$false -ErrorAction SilentlyContinue
 Translate-Errors -Label "CBS.log" -MatchResults $cbsFaults
+
+# --- Reboot vs Component Store Check ---
+Write-Output "`n[Diagnostics]"
+
+# Check for pending reboot
+$rebootKeys = @(
+    "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
+    "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
+    "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager"
+)
+
+$rebootPending = $false
+
+if (Test-Path $rebootKeys[0]) { $rebootPending = $true; Write-Output "  [REBOOT PENDING] CBS RebootPending key exists." }
+if (Test-Path $rebootKeys[1]) { $rebootPending = $true; Write-Output "  [REBOOT PENDING] WindowsUpdate RebootRequired key exists." }
+
+$pfro = (Get-ItemProperty -Path $rebootKeys[2] -Name "PendingFileRenameOperations" -ErrorAction SilentlyContinue)
+if ($pfro) { $rebootPending = $true; Write-Output "  [REBOOT PENDING] PendingFileRenameOperations exists in Session Manager." }
+
+if (-not $rebootPending) { Write-Output "  No pending reboot detected." }
+
+# Check component store health
+Write-Output "`n  Checking component store health (DISM)..."
+$dismResult = & DISM /Online /Cleanup-Image /CheckHealth 2>&1
+if ($dismResult -match "no component store corruption detected") {
+    Write-Output "  [HEALTHY] Component store is clean."
+} elseif ($dismResult -match "repairable") {
+    Write-Output "  [REPAIRABLE] Component store corruption detected but repairable. Run: DISM /Online /Cleanup-Image /RestoreHealth"
+} elseif ($dismResult -match "not repairable") {
+    Write-Output "  [CRITICAL] Component store corruption is not repairable. OS reinstall may be required."
+} else {
+    Write-Output "  [UNKNOWN] Could not determine component store state. Raw output:"
+    $dismResult | ForEach-Object { Write-Output "    $_" }
+}
