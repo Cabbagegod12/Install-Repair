@@ -4,43 +4,45 @@ $OutputLog = "$LogPath\SetupDiagResults.log"
 $OutputXML = "$LogPath\SetupDiagResults.xml"
 if (!(Test-Path $LogPath)) { New-Item -Path $LogPath -ItemType Directory -Force }
 
+$Divider = "=" * 60
+
 # --- Error code translation table ---
 $ErrorCodes = @{
-    "80004001"  = @{ Name = "E_NOTIMPL";                          Fix = "Function not implemented. A WU component or handler doesn't support the requested operation. Try resetting WU components." }
-    "80004005"  = @{ Name = "E_FAIL";                             Fix = "Unspecified failure. Check CBS.log context around this entry for the triggering operation." }
+    "80004001"  = @{ Name = "E_NOTIMPL";                          Fix = "Function not implemented. Try resetting WU components." }
+    "80004005"  = @{ Name = "E_FAIL";                             Fix = "Unspecified failure. Check CBS.log context around this entry." }
     "80070002"  = @{ Name = "ERROR_FILE_NOT_FOUND";               Fix = "Required file missing. Clear SoftwareDistribution cache and retry." }
-    "80070003"  = @{ Name = "ERROR_PATH_NOT_FOUND";               Fix = "Required path not found. SoftwareDistribution folder may be corrupt — stop WU services, delete it, restart." }
+    "80070003"  = @{ Name = "ERROR_PATH_NOT_FOUND";               Fix = "SoftwareDistribution folder may be corrupt — stop WU services, delete it, restart." }
     "80070005"  = @{ Name = "ERROR_ACCESS_DENIED";                Fix = "Access denied. Run as SYSTEM or check WU service account permissions." }
     "8007000E"  = @{ Name = "ERROR_OUTOFMEMORY";                  Fix = "Insufficient memory. Check available RAM and close other processes." }
     "80070032"  = @{ Name = "ERROR_NOT_SUPPORTED";                Fix = "Operation not supported. May indicate a service or driver conflict during update." }
     "80070057"  = @{ Name = "E_INVALIDARG";                       Fix = "Invalid parameter passed to WU. Often caused by corrupt update metadata. Clear SoftwareDistribution cache." }
     "80070070"  = @{ Name = "ERROR_DISK_FULL";                    Fix = "Disk full. Free space on system drive (10GB+ recommended for updates)." }
-    "8007012f"  = @{ Name = "ERROR_DIRECTORY";                    Fix = "Invalid directory path. CBS component staging path issue — run DISM /Online /Cleanup-Image /RestoreHealth" }
+    "8007012f"  = @{ Name = "ERROR_DIRECTORY";                    Fix = "Invalid directory path. CBS component staging issue — run: DISM /Online /Cleanup-Image /RestoreHealth" }
     "80070306"  = @{ Name = "E_DEPLOYMENT_FAILED";                Fix = "Pending reboot blocking install. Reboot and retry." }
     "80070422"  = @{ Name = "ERROR_SERVICE_DISABLED";             Fix = "A required service is disabled. Check: wuauserv, bits, cryptsvc, trustedinstaller are set to Manual/Automatic." }
     "80070490"  = @{ Name = "ERROR_NOT_FOUND";                    Fix = "Component not found. Run: DISM /Online /Cleanup-Image /RestoreHealth" }
     "8007139F"  = @{ Name = "ERROR_INVALID_STATE";                Fix = "Service or component in wrong state. Reboot, then check TrustedInstaller and wuauserv are running." }
     "80073712"  = @{ Name = "ERROR_SXS_COMPONENT_STORE_CORRUPT";  Fix = "Component store corrupt. Run: DISM /Online /Cleanup-Image /RestoreHealth" }
-    "80073D02"  = @{ Name = "ERROR_PACKAGE_ALREADY_EXISTS";       Fix = "AppX/MSIX package conflict. May block Store or inbox app updates — run: Get-AppxPackage | % { Add-AppxPackage -DisableDevelopmentMode -Register `$_.InstallLocation\AppxManifest.xml }" }
-    "8024000C"  = @{ Name = "WU_E_NOOP";                         Fix = "No operation required — update may already be installed or not applicable to this machine." }
+    "80073D02"  = @{ Name = "ERROR_PACKAGE_ALREADY_EXISTS";       Fix = "AppX/MSIX package conflict. Run: Get-AppxPackage | % { Add-AppxPackage -DisableDevelopmentMode -Register `$_.InstallLocation\AppxManifest.xml }" }
+    "8024000C"  = @{ Name = "WU_E_NOOP";                         Fix = "No operation required — update may already be installed or not applicable." }
     "80240007"  = @{ Name = "WU_E_INVALIDINDEX";                  Fix = "Invalid update index in WU database. Reset WU components and clear SoftwareDistribution cache." }
     "80240009"  = @{ Name = "WU_E_OPERATIONINPROGRESS";           Fix = "Another WU operation is already running. Wait or reboot, then retry." }
     "8024200D"  = @{ Name = "WU_E_UH_NEEDANOTHERDOWNLOAD";        Fix = "Update needs to be re-downloaded. Clear SoftwareDistribution cache." }
     "80240022"  = @{ Name = "WU_E_ALL_UPDATES_FAILED";            Fix = "All updates in job failed. Usually a downstream result of another error." }
     "80240034"  = @{ Name = "WU_E_DOWNLOAD_FAILED";               Fix = "Download failed. Check network connectivity and proxy settings." }
     "80240fff"  = @{ Name = "WU_E_UNEXPECTED";                    Fix = "Unexpected error. Restart Windows Update service and retry." }
-    "8024402F"  = @{ Name = "WU_E_PT_ECP_SUCCEEDED_WITH_ERRORS";  Fix = "Windows Update endpoint issue. Check network/firewall, run: netsh winhttp reset proxy" }
+    "8024402F"  = @{ Name = "WU_E_PT_ECP_SUCCEEDED_WITH_ERRORS";  Fix = "WU endpoint issue. Check network/firewall, run: netsh winhttp reset proxy" }
     "80244010"  = @{ Name = "WU_E_PT_EXCEEDED_MAX_SERVER_TRIPS";  Fix = "Too many server requests. Check for WU client loop or proxy issue." }
     "80246007"  = @{ Name = "WU_E_DM_NOTDOWNLOADED";              Fix = "Update not downloaded. Check BITS service is running." }
     "80247168"  = @{ Name = "WU_E_DM_UNKNOWN";                    Fix = "Unknown download manager error. Check BITS service and network connectivity." }
-    "80248014"  = @{ Name = "WU_E_DS_UNKNOWNSERVICE";             Fix = "Unknown service in WU datastore. Re-register WU DLLs: run WU reset script or re-register wuauserv." }
+    "80248014"  = @{ Name = "WU_E_DS_UNKNOWNSERVICE";             Fix = "Unknown service in WU datastore. Re-register WU DLLs or re-register wuauserv." }
     "800f0983"  = @{ Name = "CBS_E_SOURCE_ABSENT";                Fix = "Component source files missing. Run: DISM /Online /Cleanup-Image /RestoreHealth" }
     "855E8A7C"  = @{ Name = "STORE_E_UNKNOWN";                    Fix = "Microsoft Store internal error. Run: wsreset.exe — if persistent, re-register Store app." }
     "8B24B027"  = @{ Name = "WU_E_INTERNAL_UNKNOWN";              Fix = "Internal WU engine error. Reset WU components — if recurring, check for component store corruption." }
-    "C0070306"  = @{ Name = "E_DEPLOYMENT_FAILED_FATAL";          Fix = "Fatal deployment failure. Same root cause as 0x80070306 — reboot required, or component store needs repair." }
+    "C0070306"  = @{ Name = "E_DEPLOYMENT_FAILED_FATAL";          Fix = "Fatal deployment failure. Reboot required, or component store needs repair." }
     "C09DA1D2"  = @{ Name = "ORCHESTRATOR_E_UNKNOWN";             Fix = "Update orchestrator failure. Restart UsoSvc and wuauserv, then retry." }
-    "C1532D95"  = @{ Name = "MOSETUP_E_UNKNOWN";                  Fix = "Setup/upgrade engine error. Check SetupDiag output for upgrade-specific failure detail." }
-    "C190040F"  = @{ Name = "MOSETUP_E_INSTALL_PROVIDER_FAILED";  Fix = "Upgrade install provider failed. Usually a driver or compatibility block — run SetupDiag and check compat report." }
+    "C1532D95"  = @{ Name = "MOSETUP_E_UNKNOWN";                  Fix = "Setup/upgrade engine error. Check SetupDiag output for detail." }
+    "C190040F"  = @{ Name = "MOSETUP_E_INSTALL_PROVIDER_FAILED";  Fix = "Upgrade install provider failed. Usually a driver or compatibility block — run SetupDiag." }
     "C1900101"  = @{ Name = "MOSETUP_E_DRIVER_CONFLICT";          Fix = "Driver compatibility issue blocking upgrade. Check SetupDiag output." }
     "C1900204"  = @{ Name = "MOSETUP_E_COMPAT_SCANONLY";          Fix = "Upgrade compatibility scan failed. Check edition/language mismatch." }
 }
@@ -54,15 +56,12 @@ function Translate-Errors {
     $codeTimestamps = @{}
     foreach ($m in $MatchResults) {
         $line = $m.Line
-
         $ts = $null
         if ($line -match '(\d{4}[\/\-]\d{2}[\/\-]\d{2}[\s]\d{2}:\d{2}:\d{2})') {
             $ts = $Matches[1]
         }
-
         $codes = [regex]::Matches($line, '0x([8Cc][0-9a-fA-F]{7})|(?<!\w)([8Cc][0-9a-fA-F]{7})(?!\w)') |
                  ForEach-Object { $_.Value -replace "0x","" }
-
         foreach ($code in $codes) {
             if ($ts -and (-not $codeTimestamps.ContainsKey($code) -or $ts -gt $codeTimestamps[$code])) {
                 $codeTimestamps[$code] = $ts
@@ -76,32 +75,37 @@ function Translate-Errors {
     $translated = $found | Where-Object { $ErrorCodes.ContainsKey($_) }
     $unknown    = $found | Where-Object { -not $ErrorCodes.ContainsKey($_) }
 
-    Write-Output "`n[$Label]"
+    Write-Output $Divider
+    Write-Output " $Label"
+    Write-Output $Divider
 
     if ($found.Count -eq 0) {
-        Write-Output "  OK - No errors detected."
+        Write-Output " STATUS : OK - No errors detected."
         return
     }
 
     if ($translated.Count -gt 0) {
-        Write-Output "  Known errors:"
-        $translated | ForEach-Object {
-            $e  = $ErrorCodes[$_]
-            $ts = $codeTimestamps[$_]
-            Write-Output "    [$ts] 0x$_ | $($e.Name)"
-            Write-Output "    Fix: $($e.Fix)"
+        foreach ($code in $translated) {
+            $e  = $ErrorCodes[$code]
+            $ts = $codeTimestamps[$code]
+            Write-Output " TIME   : $ts"
+            Write-Output " CODE   : 0x$code | $($e.Name)"
+            Write-Output " FIX    : $($e.Fix)"
+            Write-Output ""
         }
     }
 
     if ($unknown.Count -gt 0) {
-        Write-Output "  Unknown codes:"
-        $unknown | ForEach-Object {
-            Write-Output "    [$($codeTimestamps[$_])] 0x$_"
-        }
+        Write-Output " UNKNOWN CODES (no translation):"
+        $unknown | ForEach-Object { Write-Output "   [$($codeTimestamps[$_])] 0x$_" }
     }
 }
 
 # --- SetupDiag ---
+Write-Output ""
+Write-Output $Divider
+Write-Output " Running SetupDiag..."
+Write-Output $Divider
 Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/?linkid=870142" -OutFile "$LogPath\SetupDiag.exe" -UseBasicParsing *>&1 | Out-Null
 Start-Process -FilePath "$LogPath\SetupDiag.exe" -ArgumentList "/Output:$OutputLog /Format:log /Verbose" -Wait -NoNewWindow *>&1 | Out-Null
 Start-Process -FilePath "$LogPath\SetupDiag.exe" -ArgumentList "/Output:$OutputXML /Format:xml" -Wait -NoNewWindow *>&1 | Out-Null
@@ -109,46 +113,58 @@ $setupFaults = Select-String -Path $OutputLog -Pattern "Failure|FAILED" -ErrorAc
 Translate-Errors -Label "SetupDiag" -MatchResults $setupFaults
 
 # --- Windows Update Log ---
+Write-Output ""
+Write-Output $Divider
+Write-Output " Collecting Windows Update Log..."
+Write-Output $Divider
 $WULog = "$LogPath\WindowsUpdate.log"
 Get-WindowsUpdateLog -LogPath $WULog -ErrorAction SilentlyContinue *>&1 | Out-Null
 $wuFaults = Select-String -Path $WULog -Pattern "\*FAILED\*|error code|Call error" -CaseSensitive:$false -ErrorAction SilentlyContinue
 Translate-Errors -Label "WindowsUpdate.log" -MatchResults $wuFaults
 
 # --- CBS Log ---
+Write-Output ""
 $CBSLog = "C:\Windows\Logs\CBS\CBS.log"
 $cbsFaults = Select-String -Path $CBSLog -Pattern "error|fail" -CaseSensitive:$false -ErrorAction SilentlyContinue
 Translate-Errors -Label "CBS.log" -MatchResults $cbsFaults
 
-# --- Reboot vs Component Store Check ---
-Write-Output "`n[Diagnostics]"
-
-# Check for pending reboot
-$rebootKeys = @(
-    "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
-    "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
-    "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager"
-)
+# --- Reboot + Component Store Check ---
+Write-Output ""
+Write-Output $Divider
+Write-Output " Diagnostics"
+Write-Output $Divider
 
 $rebootPending = $false
+if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") {
+    $rebootPending = $true
+    Write-Output " REBOOT : CBS RebootPending key exists."
+}
+if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") {
+    $rebootPending = $true
+    Write-Output " REBOOT : WindowsUpdate RebootRequired key exists."
+}
+$pfro = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager" -Name "PendingFileRenameOperations" -ErrorAction SilentlyContinue
+if ($pfro) {
+    $rebootPending = $true
+    Write-Output " REBOOT : PendingFileRenameOperations exists in Session Manager."
+}
+if (-not $rebootPending) { Write-Output " REBOOT : No pending reboot detected." }
 
-if (Test-Path $rebootKeys[0]) { $rebootPending = $true; Write-Output "  [REBOOT PENDING] CBS RebootPending key exists." }
-if (Test-Path $rebootKeys[1]) { $rebootPending = $true; Write-Output "  [REBOOT PENDING] WindowsUpdate RebootRequired key exists." }
-
-$pfro = (Get-ItemProperty -Path $rebootKeys[2] -Name "PendingFileRenameOperations" -ErrorAction SilentlyContinue)
-if ($pfro) { $rebootPending = $true; Write-Output "  [REBOOT PENDING] PendingFileRenameOperations exists in Session Manager." }
-
-if (-not $rebootPending) { Write-Output "  No pending reboot detected." }
-
-# Check component store health
-Write-Output "`n  Checking component store health (DISM)..."
+Write-Output ""
+Write-Output " Checking component store health..."
 $dismResult = & DISM /Online /Cleanup-Image /CheckHealth 2>&1
 if ($dismResult -match "no component store corruption detected") {
-    Write-Output "  [HEALTHY] Component store is clean."
+    Write-Output " DISM   : Component store is healthy."
 } elseif ($dismResult -match "repairable") {
-    Write-Output "  [REPAIRABLE] Component store corruption detected but repairable. Run: DISM /Online /Cleanup-Image /RestoreHealth"
+    Write-Output " DISM   : Corruption detected - repairable. Run: DISM /Online /Cleanup-Image /RestoreHealth"
 } elseif ($dismResult -match "not repairable") {
-    Write-Output "  [CRITICAL] Component store corruption is not repairable. OS reinstall may be required."
+    Write-Output " DISM   : Corruption is NOT repairable. OS reinstall may be required."
 } else {
-    Write-Output "  [UNKNOWN] Could not determine component store state. Raw output:"
-    $dismResult | ForEach-Object { Write-Output "    $_" }
+    Write-Output " DISM   : Could not determine state. Raw output:"
+    $dismResult | ForEach-Object { Write-Output "          $_" }
 }
+
+Write-Output ""
+Write-Output $Divider
+Write-Output " Scan complete. Logs saved to $LogPath"
+Write-Output $Divider
