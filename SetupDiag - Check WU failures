@@ -23,6 +23,11 @@ $ErrorCodes = @{
     "C1900204"  = @{ Name = "MOSETUP_E_COMPAT_SCANONLY";           Fix = "Upgrade compatibility scan failed. Check edition/language mismatch." }
     "C1900101"  = @{ Name = "MOSETUP_E_DRIVER_CONFLICT";           Fix = "Driver compatibility issue blocking upgrade. Check SetupDiag output." }
     "80070032"  = @{ Name = "ERROR_NOT_SUPPORTED";                 Fix = "Operation not supported. May indicate a service or driver conflict during update." }
+"80004005"  = @{ Name = "E_FAIL";                      Fix = "Unspecified failure. Check CBS.log context around this entry for the triggering operation." }
+"8007012f"  = @{ Name = "ERROR_DIRECTORY";              Fix = "Invalid directory path. CBS component staging path issue — run DISM /Online /Cleanup-Image /RestoreHealth" }
+"80070422"  = @{ Name = "ERROR_SERVICE_DISABLED";       Fix = "A required service is disabled. Check: wuauserv, bits, cryptsvc, trustedinstaller are set to Manual/Automatic." }
+"800f0983"  = @{ Name = "CBS_E_SOURCE_ABSENT";          Fix = "Component source files missing. Run: DISM /Online /Cleanup-Image /RestoreHealth" }
+"C0070306"  = @{ Name = "E_DEPLOYMENT_FAILED_FATAL";    Fix = "Fatal deployment failure. Same root cause as 0x80070306 — reboot required, or component store needs repair." }
 }
 
 function Translate-Errors {
