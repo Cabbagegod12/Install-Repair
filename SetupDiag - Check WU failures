@@ -51,12 +51,32 @@ function Translate-Errors {
         [Microsoft.PowerShell.Commands.MatchInfo[]]$Matches
     )
 
-    $found = $Matches | ForEach-Object { $_.Line } |
-             Select-String -Pattern "0x([8Cc][0-9a-fA-F]{7})|(?<!\w)([8Cc][0-9a-fA-F]{7})(?!\w)" -AllMatches |
-             ForEach-Object { $_.Matches } |
-             ForEach-Object { $_.Value -replace "0x","" } |
-             Sort-Object -Unique
+    # Build a lookup of code -> most recent timestamp
+    $codeTimestamps = @{}
+    foreach ($m in $Matches) {
+        $line = $m.Line
 
+        # Extract timestamp — handles both WU format (2026/05/12 15:05:33) and CBS format (2026-05-12 14:58:20)
+        $ts = $null
+        if ($line -match '(\d{4}[\/\-]\d{2}[\/\-]\d{2}[\s]\d{2}:\d{2}:\d{2})') {
+            $ts = $matches[1]
+        }
+
+        # Extract error codes
+        $codes = [regex]::Matches($line, '0x([8Cc][0-9a-fA-F]{7})|(?<!\w)([8Cc][0-9a-fA-F]{7})(?!\w)') |
+                 ForEach-Object { $_.Value -replace "0x","" }
+
+        foreach ($code in $codes) {
+            # Keep the most recent timestamp per code
+            if ($ts -and (-not $codeTimestamps.ContainsKey($code) -or $ts -gt $codeTimestamps[$code])) {
+                $codeTimestamps[$code] = $ts
+            } elseif (-not $codeTimestamps.ContainsKey($code)) {
+                $codeTimestamps[$code] = "Unknown"
+            }
+        }
+    }
+
+    $found      = $codeTimestamps.Keys | Sort-Object
     $translated = $found | Where-Object { $ErrorCodes.ContainsKey($_) }
     $unknown    = $found | Where-Object { -not $ErrorCodes.ContainsKey($_) }
 
@@ -70,15 +90,18 @@ function Translate-Errors {
     if ($translated.Count -gt 0) {
         Write-Output "  Known errors:"
         $translated | ForEach-Object {
-            $e = $ErrorCodes[$_]
-            Write-Output "    0x$_ | $($e.Name)"
+            $e  = $ErrorCodes[$_]
+            $ts = $codeTimestamps[$_]
+            Write-Output "    [$ts] 0x$_ | $($e.Name)"
             Write-Output "    Fix: $($e.Fix)"
         }
     }
 
     if ($unknown.Count -gt 0) {
         Write-Output "  Unknown codes:"
-        $unknown | ForEach-Object { Write-Output "    0x$_" }
+        $unknown | ForEach-Object {
+            Write-Output "    [$($codeTimestamps[$_])] 0x$_"
+        }
     }
 }
 
