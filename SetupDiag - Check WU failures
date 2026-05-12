@@ -48,26 +48,22 @@ $ErrorCodes = @{
 function Translate-Errors {
     param(
         [string]$Label,
-        [Microsoft.PowerShell.Commands.MatchInfo[]]$Matches
+        [Microsoft.PowerShell.Commands.MatchInfo[]]$MatchResults
     )
 
-    # Build a lookup of code -> most recent timestamp
     $codeTimestamps = @{}
-    foreach ($m in $Matches) {
+    foreach ($m in $MatchResults) {
         $line = $m.Line
 
-        # Extract timestamp — handles both WU format (2026/05/12 15:05:33) and CBS format (2026-05-12 14:58:20)
         $ts = $null
         if ($line -match '(\d{4}[\/\-]\d{2}[\/\-]\d{2}[\s]\d{2}:\d{2}:\d{2})') {
-            $ts = $matches[1]
+            $ts = $Matches[1]
         }
 
-        # Extract error codes
         $codes = [regex]::Matches($line, '0x([8Cc][0-9a-fA-F]{7})|(?<!\w)([8Cc][0-9a-fA-F]{7})(?!\w)') |
                  ForEach-Object { $_.Value -replace "0x","" }
 
         foreach ($code in $codes) {
-            # Keep the most recent timestamp per code
             if ($ts -and (-not $codeTimestamps.ContainsKey($code) -or $ts -gt $codeTimestamps[$code])) {
                 $codeTimestamps[$code] = $ts
             } elseif (-not $codeTimestamps.ContainsKey($code)) {
