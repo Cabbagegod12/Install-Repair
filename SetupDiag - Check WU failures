@@ -2,12 +2,80 @@
 $LogPath = "C:\Temp"
 $OutputLog = "$LogPath\SetupDiagResults.log"
 $OutputXML = "$LogPath\SetupDiagResults.xml"
-
 if (!(Test-Path $LogPath)) { New-Item -Path $LogPath -ItemType Directory -Force }
 
-Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/?linkid=870142" -OutFile "$LogPath\SetupDiag.exe" -UseBasicParsing
+# --- Error code translation table ---
+$ErrorCodes = @{
+    "80070306"  = @{ Name = "E_DEPLOYMENT_FAILED";                Fix = "Pending reboot blocking install. Reboot and retry." }
+    "80240022"  = @{ Name = "WU_E_ALL_UPDATES_FAILED";            Fix = "All updates in job failed. Usually a downstream result of another error." }
+    "80073712"  = @{ Name = "ERROR_SXS_COMPONENT_STORE_CORRUPT";  Fix = "Component store corrupt. Run: DISM /Online /Cleanup-Image /RestoreHealth" }
+    "8024200D"  = @{ Name = "WU_E_UH_NEEDANOTHERDOWNLOAD";        Fix = "Update needs to be re-downloaded. Clear SoftwareDistribution cache." }
+    "80246007"  = @{ Name = "WU_E_DM_NOTDOWNLOADED";              Fix = "Update not downloaded. Check BITS service is running." }
+    "80070005"  = @{ Name = "ERROR_ACCESS_DENIED";                 Fix = "Access denied. Run as SYSTEM or check WU service account permissions." }
+    "80070002"  = @{ Name = "ERROR_FILE_NOT_FOUND";                Fix = "Required file missing. Clear SoftwareDistribution cache and retry." }
+    "80070490"  = @{ Name = "ERROR_NOT_FOUND";                     Fix = "Component not found. Run: DISM /Online /Cleanup-Image /RestoreHealth" }
+    "8007000E"  = @{ Name = "ERROR_OUTOFMEMORY";                   Fix = "Insufficient memory. Check available RAM and close other processes." }
+    "80070070"  = @{ Name = "ERROR_DISK_FULL";                     Fix = "Disk full. Free space on system drive (10GB+ recommended for updates)." }
+    "80240034"  = @{ Name = "WU_E_DOWNLOAD_FAILED";                Fix = "Download failed. Check network connectivity and proxy settings." }
+    "80240fff"  = @{ Name = "WU_E_UNEXPECTED";                     Fix = "Unexpected error. Restart Windows Update service and retry." }
+    "8024402F"  = @{ Name = "WU_E_PT_ECP_SUCCEEDED_WITH_ERRORS";  Fix = "Windows Update endpoint issue. Check network/firewall, run: netsh winhttp reset proxy" }
+    "80244010"  = @{ Name = "WU_E_PT_EXCEEDED_MAX_SERVER_TRIPS";  Fix = "Too many server requests. Check for WU client loop or proxy issue." }
+    "C1900204"  = @{ Name = "MOSETUP_E_COMPAT_SCANONLY";           Fix = "Upgrade compatibility scan failed. Check edition/language mismatch." }
+    "C1900101"  = @{ Name = "MOSETUP_E_DRIVER_CONFLICT";           Fix = "Driver compatibility issue blocking upgrade. Check SetupDiag output." }
+    "80070032"  = @{ Name = "ERROR_NOT_SUPPORTED";                 Fix = "Operation not supported. May indicate a service or driver conflict during update." }
+}
 
-Start-Process -FilePath "$LogPath\SetupDiag.exe" -ArgumentList "/Output:$OutputLog /Format:log /Verbose" -Wait -NoNewWindow
-Start-Process -FilePath "$LogPath\SetupDiag.exe" -ArgumentList "/Output:$OutputXML /Format:xml" -Wait -NoNewWindow
+function Translate-Errors {
+    param(
+        [string]$Label,
+        [Microsoft.PowerShell.Commands.MatchInfo[]]$Matches
+    )
 
-Write-Output "SetupDiag finished. Logs saved to $OutputLog"
+    $found = $Matches | ForEach-Object { $_.Line } |
+             Select-String -Pattern "0x([8Cc][0-9a-fA-F]{7})|(?<!\w)([8Cc][0-9a-fA-F]{7})(?!\w)" -AllMatches |
+             ForEach-Object { $_.Matches } |
+             ForEach-Object { $_.Value -replace "0x","" } |
+             Sort-Object -Unique
+
+    $translated = $found | Where-Object { $ErrorCodes.ContainsKey($_) }
+    $unknown    = $found | Where-Object { -not $ErrorCodes.ContainsKey($_) }
+
+    Write-Output "`n[$Label]"
+
+    if ($found.Count -eq 0) {
+        Write-Output "  OK - No errors detected."
+        return
+    }
+
+    if ($translated.Count -gt 0) {
+        Write-Output "  Known errors:"
+        $translated | ForEach-Object {
+            $e = $ErrorCodes[$_]
+            Write-Output "    0x$_ | $($e.Name)"
+            Write-Output "    Fix: $($e.Fix)"
+        }
+    }
+
+    if ($unknown.Count -gt 0) {
+        Write-Output "  Unknown codes:"
+        $unknown | ForEach-Object { Write-Output "    0x$_" }
+    }
+}
+
+# --- SetupDiag ---
+Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/?linkid=870142" -OutFile "$LogPath\SetupDiag.exe" -UseBasicParsing *>&1 | Out-Null
+Start-Process -FilePath "$LogPath\SetupDiag.exe" -ArgumentList "/Output:$OutputLog /Format:log /Verbose" -Wait -NoNewWindow *>&1 | Out-Null
+Start-Process -FilePath "$LogPath\SetupDiag.exe" -ArgumentList "/Output:$OutputXML /Format:xml" -Wait -NoNewWindow *>&1 | Out-Null
+$setupFaults = Select-String -Path $OutputLog -Pattern "Failure|FAILED" -ErrorAction SilentlyContinue
+Translate-Errors -Label "SetupDiag" -Matches $setupFaults
+
+# --- Windows Update Log ---
+$WULog = "$LogPath\WindowsUpdate.log"
+Get-WindowsUpdateLog -LogPath $WULog -ErrorAction SilentlyContinue *>&1 | Out-Null
+$wuFaults = Select-String -Path $WULog -Pattern "\*FAILED\*|error code|Call error" -CaseSensitive:$false -ErrorAction SilentlyContinue
+Translate-Errors -Label "WindowsUpdate.log" -Matches $wuFaults
+
+# --- CBS Log ---
+$CBSLog = "C:\Windows\Logs\CBS\CBS.log"
+$cbsFaults = Select-String -Path $CBSLog -Pattern "error|fail" -CaseSensitive:$false -ErrorAction SilentlyContinue
+Translate-Errors -Label "CBS.log" -Matches $cbsFaults
