@@ -1,7 +1,4 @@
-# ============================================================
-# WU Failure Investigator (No 'if' keyword, no inline switch)
-# Report: C:\Temp\NinjaKBLogs\WU_FailureReport.txt
-#
+
 # Exit codes:
 #   0  = Report generated (failure found OR diagnostics produced)
 #   10 = No failure found in lookback window
