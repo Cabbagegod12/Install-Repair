@@ -1,4 +1,4 @@
-$isoUrl = "https://software.download.prss.microsoft.com/dbazure/Win11_25H2_EnglishInternational_x64_v2.iso?t=75bd6545-8e67-496d-8304-7a7fb521cc89&P1=1777631853&P2=601&P3=2&P4=x5RxRN%2brFg1xTMHQ9qRXKtW9%2bfKtboFCNf3aFQhWsF7XMdDtuL%2b6Qlphsb%2bFT2jxw8zVheVbRDnKKXq9cyPBBd50tWWEGVxSclLaRz2rHj4X%2bZGM8YSV9BJwkLuZ%2bwj2VJXEz%2fj9uarX7leu2rAomVTVd1wPSREA%2bnV6wMSSyMgOG3hS07H%2bl71HOXxUE7ZOFqKkXnNkib1e%2fq30b8oerBK%2fwz1xgA6S6PmITgte8%2fOh4qnnvtm%2brQG68TkvoCOkiRsOfjMVBEX8VJInAbT0tiAxwtvKkSej6R68%2f5C6XQTmJcYvV3GBAoWJoP0EFbL8InqN%2bG9cK4OmQmQjbv7P6w%3d%3d
+$isoUrl = ""
 "
 $isoPath = "C:\Windows\Temp\Windows.iso"
 
