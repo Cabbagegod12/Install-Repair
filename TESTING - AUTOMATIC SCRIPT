@@ -1,68 +1,115 @@
-# Optimized for remote execution as SYSTEM
-$LogPath = "C:\Windows\Logs\WU_Repair_$(Get-Date -Format 'yyyyMMdd').log"
+# Repair-WindowsUpdate.ps1 — full WU component reset + health repair
+# Paste into elevated PS window. No reboot, no prompts, quiet console, full log.
+# Log: C:\ProgramData\WU-Repair\repair_<timestamp>.log
 
-function Write-Log($Message, $Color = "White") {
-    $TimeStamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-    Write-Host $Message -ForegroundColor $Color
-    "[$TimeStamp] $Message" | Out-File -FilePath $LogPath -Append
+$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference    = 'SilentlyContinue'
+
+$LogDir = 'C:\ProgramData\WU-Repair'
+New-Item -Path $LogDir -ItemType Directory -Force | Out-Null
+$Log = Join-Path $LogDir ("repair_{0:yyyyMMdd_HHmmss}.log" -f (Get-Date))
+
+function Write-Log {
+    param([string]$Msg, [string]$Level = 'INFO')
+    $line = "{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}" -f (Get-Date), $Level, $Msg
+    Add-Content -Path $Log -Value $line
+    Write-Host $line
 }
 
-Write-Log "Starting Windows Update Repair as ([Security.Principal.WindowsIdentity]::GetCurrent().Name)" "Green"
+# --- Elevation check ---
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host 'ERROR: Run elevated.' -ForegroundColor Red; return
+}
 
-# 1. Kill locking processes
-Write-Log "Killing potential locking processes..." "Yellow"
-$ProcessesToKill = @("wuauclt", "usoclient", "TiWorker", "trustedinstaller")
-foreach ($p in $ProcessesToKill) { Stop-Process -Name $p -Force -ErrorAction SilentlyContinue }
+Write-Log '=== Windows Update repair started ==='
 
-# 2. Stop Services (with force)
-$Services = @("wuauserv", "bits", "cryptsvc", "appidsvc", "msiserver")
-foreach ($service in $Services) {
-    Stop-Service $service -Force -ErrorAction SilentlyContinue
-    $s = Get-Service $service -ErrorAction SilentlyContinue
-    if ($s.Status -ne 'Stopped') {
-        # Fallback: Kill by service name if it hangs
-        $id = (Get-WmiObject Win32_Service | Where-Object {$_.Name -eq $service}).ProcessId
-        if ($id -gt 0) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+# --- 1. Stop WU service stack (with force-kill fallback) ---
+$Services = 'wuauserv','bits','cryptsvc','msiserver','usosvc','dosvc'
+foreach ($s in $Services) {
+    $svc = Get-Service $s -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -ne 'Stopped') {
+        Write-Log "Stopping $s"
+        Stop-Service $s -Force -ErrorAction SilentlyContinue
+        $svc.WaitForStatus('Stopped','00:00:30') 2>$null
+        if ((Get-Service $s).Status -ne 'Stopped') {
+            Write-Log "$s stuck — killing host process" 'WARN'
+            $svcPid = (Get-CimInstance Win32_Service -Filter "Name='$s'").ProcessId
+            if ($svcPid -gt 0) { Stop-Process -Id $svcPid -Force }
+        }
     }
 }
+Start-Sleep -Seconds 3
 
-# 3. Clear Caches & $WinREAgent
-Remove-Item "$env:ALLUSERSPROFILE\Application Data\Microsoft\Network\Downloader\qmgr*.dat" -ErrorAction SilentlyContinue
-foreach ($f in @("$env:SystemRoot\SoftwareDistribution", "$env:SystemRoot\System32\catroot2")) {
-    if (Test-Path $f) { Rename-Item -Path $f -NewName "$($f | Split-Path -Leaf).bak_$(Get-Date -Format 'HHmmss')" -Force -ErrorAction SilentlyContinue }
+# --- 2. Clear BITS queue ---
+Write-Log 'Clearing BITS job queue'
+Get-BitsTransfer -AllUsers -ErrorAction SilentlyContinue | Remove-BitsTransfer -ErrorAction SilentlyContinue
+Remove-Item "$env:ALLUSERSPROFILE\Microsoft\Network\Downloader\qmgr*.dat" -Force -ErrorAction SilentlyContinue
+
+# --- 3. Rename SoftwareDistribution + catroot2 (rename, not delete — recoverable) ---
+$Stamp = Get-Date -Format 'yyyyMMddHHmmss'
+foreach ($p in @("$env:SystemRoot\SoftwareDistribution", "$env:SystemRoot\System32\catroot2")) {
+    if (Test-Path $p) {
+        Write-Log "Renaming $p -> $p.bak_$Stamp"
+        Rename-Item $p "$p.bak_$Stamp" -Force -ErrorAction SilentlyContinue
+        if (Test-Path $p) { Write-Log "Rename failed for $p (in use) — continuing" 'WARN' }
+    }
 }
-if (Test-Path "C:\$WinREAgent") { Remove-Item "C:\$WinREAgent" -Recurse -Force -ErrorAction SilentlyContinue }
+# Purge old .bak copies >14 days to stop disk bloat
+Get-ChildItem "$env:SystemRoot" -Directory -Filter 'SoftwareDistribution.bak_*' |
+    Where-Object { $_.CreationTime -lt (Get-Date).AddDays(-14) } |
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
-# 4. DISM Component Cleanup & .NET NGEN
-Write-Log "Running Component Store Cleanup..." "Yellow"
-& DISM.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
-
-Write-Log "Refreshing .NET features and NGEN cache..."
-Get-WindowsOptionalFeature -Online | Where-Object { $_.FeatureName -like "*NetFx*" -and $_.State -eq "Enabled" } | ForEach-Object {
-    Enable-WindowsOptionalFeature -Online -FeatureName $_.FeatureName -All -NoRestart -ErrorAction SilentlyContinue
-}
-foreach ($fw in @("v4.0.30319", "v2.0.50727")) {
-    $ngen = "$env:SystemRoot\Microsoft.NET\Framework64\$fw\ngen.exe"
-    if (Test-Path $ngen) { Start-Process $ngen -ArgumentList "update /force" -Wait -NoNewWindow }
-}
-
-# 5. Remove Staged Packages
-Write-Log "Cleaning Staged packages..." "Yellow"
-Get-WindowsPackage -Online | Where-Object { $_.PackageState -eq "Staged" } | ForEach-Object {
-    Write-Log "Removing package: $($_.PackageName)"
-    Remove-WindowsPackage -Online -PackageName $_.PackageName -NoRestart -ErrorAction SilentlyContinue
-}
-
-# 6. Restart & Sync
-foreach ($service in $Services) { Start-Service $service -ErrorAction SilentlyContinue }
-
-Write-Log "Triggering Update Search via COM..." "Green"
-try {
-    $UpdateSession = New-Object -ComObject Microsoft.Update.Session
-    $UpdateSearcher = $UpdateSession.CreateUpdateSearcher()
-    $UpdateSearcher.Search("IsInstalled=0 and Type='Software'") | Out-Null
-} catch {
-    & usoclient StartInteractiveScan
+# --- 4. Re-register WU DLLs (quiet) ---
+Write-Log 'Re-registering WU DLLs'
+$Dlls = 'atl.dll','urlmon.dll','mshtml.dll','shdocvw.dll','browseui.dll','jscript.dll',
+        'vbscript.dll','scrrun.dll','msxml.dll','msxml3.dll','msxml6.dll','actxprxy.dll',
+        'softpub.dll','wintrust.dll','dssenh.dll','rsaenh.dll','gpkcsp.dll','sccbase.dll',
+        'slbcsp.dll','cryptdlg.dll','oleaut32.dll','ole32.dll','shell32.dll','initpki.dll',
+        'wuapi.dll','wuaueng.dll','wuaueng1.dll','wucltui.dll','wups.dll','wups2.dll',
+        'wuweb.dll','qmgr.dll','qmgrprxy.dll','wucltux.dll','muweb.dll','wuwebv.dll'
+foreach ($d in $Dlls) {
+    $path = Join-Path "$env:SystemRoot\System32" $d
+    if (Test-Path $path) { Start-Process regsvr32.exe -ArgumentList "/s `"$path`"" -Wait -WindowStyle Hidden }
 }
 
-Write-Log "REPAIR FINISHED." "Green"
+# --- 5. Reset Winsock + WinHTTP proxy (takes effect after next reboot, harmless now) ---
+Write-Log 'Resetting Winsock + WinHTTP proxy'
+netsh winsock reset            | Out-File -Append $Log
+netsh winhttp reset proxy      | Out-File -Append $Log
+
+# --- 6. Reset WU security descriptors ---
+Write-Log 'Resetting service security descriptors'
+sc.exe sdset wuauserv 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;AU)(A;;CCLCSWRPWPDTLOCRRC;;;PU)' | Out-Null
+sc.exe sdset bits     'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;AU)(A;;CCLCSWRPWPDTLOCRRC;;;PU)' | Out-Null
+
+# --- 7. Component store repair (DISM) then SFC ---
+Write-Log 'DISM RestoreHealth (this is the slow bit, 5-30 min)'
+$dism = Start-Process dism.exe -ArgumentList '/Online','/Cleanup-Image','/RestoreHealth',"/LogPath:$LogDir\dism.log" -Wait -PassThru -WindowStyle Hidden
+Write-Log "DISM exit code: $($dism.ExitCode)" $(if ($dism.ExitCode -eq 0) {'INFO'} else {'WARN'})
+
+Write-Log 'SFC /scannow'
+$sfc = Start-Process sfc.exe -ArgumentList '/scannow' -Wait -PassThru -WindowStyle Hidden
+Write-Log "SFC exit code: $($sfc.ExitCode)" $(if ($sfc.ExitCode -eq 0) {'INFO'} else {'WARN'})
+# CBS log reference if needed: C:\Windows\Logs\CBS\CBS.log
+
+# --- 8. Restart services ---
+foreach ($s in $Services) {
+    $svc = Get-Service $s -ErrorAction SilentlyContinue
+    if ($svc) {
+        Write-Log "Starting $s"
+        Set-Service $s -StartupType Manual -ErrorAction SilentlyContinue
+        Start-Service $s -ErrorAction SilentlyContinue
+    }
+}
+# wuauserv/bits back to sensible defaults
+Set-Service wuauserv -StartupType Manual    -ErrorAction SilentlyContinue
+Set-Service bits     -StartupType Manual    -ErrorAction SilentlyContinue
+Set-Service cryptsvc -StartupType Automatic -ErrorAction SilentlyContinue
+
+# --- 9. Force a fresh detection cycle ---
+Write-Log 'Triggering update detection'
+try { (New-Object -ComObject Microsoft.Update.AutoUpdate).DetectNow() } catch {}
+Start-Process UsoClient.exe -ArgumentList 'StartScan' -WindowStyle Hidden -ErrorAction SilentlyContinue
+
+Write-Log '=== Repair complete. No reboot performed — DISM/SFC/Winsock fixes finalise on next natural restart. ==='
+Write-Host "`nLog: $Log" -ForegroundColor Cyan
