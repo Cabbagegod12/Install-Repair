@@ -1,5 +1,4 @@
-# Repair-WindowsUpdate.ps1 — full WU component reset + health repair
-# Paste into elevated PS window. No reboot, no prompts, quiet console, full log.
+
 # Log: C:\ProgramData\WU-Repair\repair_<timestamp>.log
 
 $ErrorActionPreference = 'SilentlyContinue'
