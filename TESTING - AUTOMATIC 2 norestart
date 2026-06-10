@@ -1,0 +1,56 @@
+& {
+    $Log = "C:\Windows\Logs\WU_Repair_NoRestart.log"
+    Write-Host "--- Starting Repair (No-Restart Mode) ---" -ForegroundColor Cyan
+    
+    # 1. Kill and Stop
+    $Svc = @("wuauserv", "bits", "cryptsvc", "appidsvc", "msiserver")
+    $Svc | ForEach-Object { Stop-Service $_ -Force -ErrorAction SilentlyContinue }
+    $Proc = @("wuauclt", "usoclient", "TiWorker", "trustedinstaller")
+    $Proc | ForEach-Object { Stop-Process -Name $_ -Force -ErrorAction SilentlyContinue }
+
+    # 2. Clear Caches & WinREAgent (Fixes 0x800f0922)
+    $Paths = @("$env:SystemRoot\SoftwareDistribution", "$env:SystemRoot\System32\catroot2")
+    $Paths | ForEach-Object { 
+        if(Test-Path $_){ Rename-Item $_ -NewName "$($_ | Split-Path -Leaf).bak_$(Get-Date -Format 'HHmm')" -Force -ErrorAction SilentlyContinue } 
+    }
+    if(Test-Path "C:\$WinREAgent"){ Remove-Item "C:\$WinREAgent" -Recurse -Force -ErrorAction SilentlyContinue }
+
+    # 3. Component Store Cleanup 
+    # This removes old versions of updates that are blocking new security patches
+    Write-Host "--- Phase 3: DISM Component Cleanup ---" -ForegroundColor Yellow
+    & DISM.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase /NoRestart
+
+    # 4. .NET & NGEN Repair
+    Write-Host "--- Phase 4: .NET & NGEN Refresh ---" -ForegroundColor Yellow
+    Get-WindowsOptionalFeature -Online | Where { $_.FeatureName -like "*NetFx*" -and $_.State -eq "Enabled" } | ForEach {
+        Enable-WindowsOptionalFeature -Online -FeatureName $_.FeatureName -All -NoRestart -ErrorAction SilentlyContinue
+    }
+    $ngen = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\ngen.exe"
+    if(Test-Path $ngen){ Start-Process $ngen -ArgumentList "update /force" -Wait -NoNewWindow }
+
+    # 5. Remove Staged Packages (These are 'ghost' files that cause 0x80073712)
+    Write-Host "--- Phase 5: Cleaning Staged Packages ---" -ForegroundColor Yellow
+    Get-WindowsPackage -Online | Where { $_.PackageState -eq "Staged" } | ForEach {
+        Remove-WindowsPackage -Online -PackageName $_.PackageName -NoRestart -ErrorAction SilentlyContinue
+    }
+
+    # 6. Clear Pending File Rename Operations
+    # This "tricks" the installer into thinking a reboot isn't strictly required yet
+    try {
+        Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations' -Value $null -ErrorAction SilentlyContinue
+    } catch {}
+
+    # 7. Restart Services & Force Sync
+    $Svc | ForEach-Object { Start-Service $_ -ErrorAction SilentlyContinue }
+    
+    try {
+        # Triggering update check via COM (The most reliable SYSTEM-level method)
+        $Searcher = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
+        $Searcher.Search("IsInstalled=0 and Type='Software'") | Out-Null
+        Write-Host "Update Sync Triggered." -ForegroundColor Green
+    } catch { 
+        & usoclient StartInteractiveScan 
+    }
+
+    Write-Host "--- FINISHED. No restart was performed. ---" -ForegroundColor Cyan
+}
