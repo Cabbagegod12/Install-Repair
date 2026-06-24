@@ -1,0 +1,2 @@
+Invoke-WebRequest -Uri "https://dot.net/v1/dotnet-install.ps1" -OutFile "C:\Temp\dotnet-install.ps1"
+& "C:\Temp\dotnet-install.ps1" -Runtime dotnet -Version 8.0.28
