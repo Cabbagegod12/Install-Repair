@@ -1,30 +1,26 @@
 #Requires -RunAsAdministrator
 <#
   Fix-KB5097149-DesktopRuntime.ps1
-  Breaks the .NET 8.0.27 (x64) Windows Installer self-repair loop by installing
-  the 8.0.28 Desktop Runtime standalone Burn bundle, which supersedes the full
-  8.0.27 component set (Host, Host FX Resolver, Runtime, Desktop Runtime) in one
+  Breaks the .NET 8.0.x (x64) Windows Installer self-repair loop by installing
+  the 8.0.30 Desktop Runtime standalone Burn bundle, which supersedes the full
+  earlier component set (Host, Host FX Resolver, Runtime, Desktop Runtime) in one
   coherent transaction. Verifies SHA512 before running. Ninja paste-in / SYSTEM-safe.
 #>
-
 $ErrorActionPreference = 'Stop'
-$url      = 'https://builds.dotnet.microsoft.com/dotnet/WindowsDesktop/8.0.28/windowsdesktop-runtime-8.0.28-win-x64.exe'
-$sha512   = '931E5463994AE1D4984BCC05BAF940979511185EC1A9BCA0A5C0E5963D290FBFE3B348E5BD804FECBE698669374A34CEE20E6D1E220E275E1536D55C848FC068'
-$work     = Join-Path $env:TEMP 'dotnet8028'
-$exe      = Join-Path $work 'windowsdesktop-runtime-8.0.28-win-x64.exe'
-$log      = Join-Path $work 'install_8028.log'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$url      = 'https://builds.dotnet.microsoft.com/dotnet/WindowsDesktop/8.0.30/windowsdesktop-runtime-8.0.30-win-x64.exe'
+$sha512   = 'B4498F93CD6817E28ACD5C2AAA80FB7271F5EA62D7F3E2171B2B30D36A15BA950311208CEA55FC0903FC962FBC3184D457885DFE7C4AB19C022B52FFF6FCACEB'
+$work     = Join-Path $env:TEMP 'dotnet8030'
+$exe      = Join-Path $work 'windowsdesktop-runtime-8.0.30-win-x64.exe'
+$log      = Join-Path $work 'install_8030.log'
 New-Item -ItemType Directory -Path $work -Force | Out-Null
-
 function Log($m){ Write-Host "[$(Get-Date -f HH:mm:ss)] $m" }
-
 # --- Pre-state ---
 $dotnet = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe'
 Log "Before:"; & $dotnet --list-runtimes 2>$null | Where-Object {$_ -match 'NETCore|WindowsDesktop'} | ForEach-Object { Log "  $_" }
-
 # --- Download ---
-Log "Downloading 8.0.28 desktop runtime..."
+Log "Downloading 8.0.30 desktop runtime..."
 Invoke-WebRequest -Uri $url -OutFile $exe -UseBasicParsing
-
 # --- Verify SHA512 (abort on mismatch) ---
 $hash = (Get-FileHash -Path $exe -Algorithm SHA512).Hash
 if ($hash -ne $sha512) {
@@ -32,7 +28,6 @@ if ($hash -ne $sha512) {
     exit 1
 }
 Log "SHA512 verified."
-
 # --- Install (Burn bundle: run the EXE directly, NOT via msiexec) ---
 Log "Installing silently..."
 $p = Start-Process -FilePath $exe -ArgumentList "/install","/quiet","/norestart","/log `"$log`"" -Wait -PassThru
@@ -46,12 +41,10 @@ $meaning = switch ($rc) {
     default {"Exit $rc - check $log"}
 }
 Log "Installer exit code: $rc ($meaning)"
-
 # --- Post-state ---
 Log "After:"; & $dotnet --list-runtimes 2>$null | Where-Object {$_ -match 'NETCore|WindowsDesktop'} | ForEach-Object { Log "  $_" }
-
 if ($rc -in 0,3010,1638) {
-    Log "RESULT: 8.0.28 in place - loop should be broken. If 3010, schedule a reboot."
+    Log "RESULT: 8.0.30 in place - loop should be broken. If 3010, schedule a reboot."
     if ($rc -eq 3010) { exit 3010 } else { exit 0 }
 } else {
     Log "RESULT: install did not succeed - inspect $log (search for 'Error 0x' / 'Apply complete')."
