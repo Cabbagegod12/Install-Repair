@@ -1,0 +1,2 @@
+DISM /Online /Get-Intl | findstr /i "UI Installed"
+Get-ComputerInfo OsArchitecture, WindowsEditionId
