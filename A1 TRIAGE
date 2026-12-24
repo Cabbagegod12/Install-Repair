@@ -1,0 +1,170 @@
+
+& {
+    $days = 30
+    if ($env:Days -match '^\d+$') { $days = [int]$env:Days }
+    $field = $env:ResultsCustomField
+    if ($field -eq 'null') { $field = $null }
+
+    $report = New-Object System.Collections.Generic.List[string]
+    function Add-Line([string]$Text) { $report.Add($Text) }  # collected here, printed once at the end
+
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin) {
+        Write-Host 'STOPPED: open PowerShell with "Run as administrator" and try again.' -ForegroundColor Red
+        return
+    }
+
+    # Error code -> likely cause and the one fix to try first
+    $store = 'Component store corrupt or source missing | DISM RestoreHealth with a matching ISO source'
+    $net   = 'Network, proxy or TLS problem | Check proxy, firewall and DNS'
+    $map = @{
+        '0x800f0831' = $store
+        '0x800f081f' = $store
+        '0x80073712' = $store
+        '0x800736cc' = $store
+        '0x800f0982' = $store
+        '0x800f0983' = $store
+        '0x800f0986' = $store
+        '0x8007000d' = 'Invalid data: bad download or corrupt store | Clear SoftwareDistribution, then DISM RestoreHealth'
+        '0x80070002' = 'Missing file | Clear SoftwareDistribution; if it repeats, find the missing file in the CBS lines'
+        '0x80070003' = 'Missing path | Find the missing path in the CBS lines'
+        '0x80070490' = 'Usually a driver operation failure | Clear pending updates, check drivers'
+        '0x80070020' = 'File locked, often by antivirus | Clean boot and retry'
+        '0x80070005' = 'Access denied | Find the file or key in the CBS lines, check antivirus and permissions'
+        '0x80070070' = 'Disk full | Free space on C:'
+        '0x80070422' = 'A required service is disabled | Re-enable it (see Services above)'
+        '0x80070643' = 'Installer failed: .NET, Defender or WinRE update | Check which KB failed; for WinRE check recovery partition size'
+        '0x800f0922' = 'Often a full EFI/System Reserved partition | Check its free space above'
+        '0x800f0823' = 'Needs a newer servicing stack | Install the latest servicing stack or cumulative update'
+        '0x800705b4' = 'Timed out | Reboot and retry'
+        '0xc190020e' = 'Not enough free disk space for the upgrade | Free up space on the system drive'
+        '0x8007139f' = 'Something was in the wrong state for the install | Reboot and retry'
+        '0x80242016' = 'Unexpected state after the reboot | Reboot and retry'
+        '0x80240016' = 'Another install was running or a reboot was pending | Reboot and retry'
+        '0x8024001e' = 'Update service or PC was shutting down | Retry'
+        '0x80073d02' = 'App was open while it was being updated | Close the app and retry'
+    }
+    function Get-Advice([string]$Code) {
+        if ($map.ContainsKey($Code)) { return $map[$Code] }
+        if ($Code -like '0x80072*')  { return $net }
+        if ($Code -like '0x8024*')   { return 'Update agent, WSUS or policy | Check policy above, then reset SoftwareDistribution' }
+        if ($Code -like '0x800f*')   { return 'Servicing (CBS) failure | Read the CBS lines above' }
+        return 'Not in the table | Look the code up, and read the CBS lines above'
+    }
+
+    # --- Device ---
+    Add-Line '=== DEVICE ==='
+    try {
+        $os  = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $ubr = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR
+        $release = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').DisplayVersion
+        Add-Line "$env:COMPUTERNAME | $($os.Caption) $release | build $($os.BuildNumber).$ubr | last boot $($os.LastBootUpTime)"
+    } catch { Add-Line "OS details unavailable: $($_.Exception.Message)" }
+
+    try {
+        $drive  = Get-PSDrive -Name $env:SystemDrive.TrimEnd(':') -ErrorAction Stop
+        $freeGB = [math]::Round($drive.Free / 1GB, 1)
+        $flag   = if ($freeGB -lt 20) { '[CHECK] ' } else { '' }
+        Add-Line "${flag}System drive free: $freeGB GB"
+    } catch { Add-Line 'System drive free: unavailable' }
+
+    try {
+        $sysParts = @(Get-Partition -ErrorAction Stop | Where-Object { $_.IsSystem })
+        foreach ($part in $sysParts) {
+            $vol    = $part | Get-Volume -ErrorAction Stop
+            $freeMB = [math]::Round($vol.SizeRemaining / 1MB)
+            $flag   = if ($freeMB -lt 20) { '[CHECK] ' } else { '' }
+            Add-Line "${flag}EFI/System partition free: $freeMB MB of $([math]::Round($vol.Size / 1MB)) MB"
+        }
+    } catch { Add-Line 'EFI/System partition free: unavailable' }
+
+    $pending = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+               (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+    if ($pending) { Add-Line '[CHECK] Reboot pending: reboot before trying anything else' } else { Add-Line 'Reboot pending: no' }
+
+    # --- Services and policy ---
+    Add-Line ''
+    Add-Line '=== SERVICES AND POLICY ==='
+    foreach ($name in 'wuauserv', 'bits', 'cryptsvc', 'TrustedInstaller') {
+        $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if (-not $svc) { Add-Line "[CHECK] $name is missing" }
+        elseif ($svc.StartType -eq 'Disabled') { Add-Line "[CHECK] $name is disabled" }
+        else { Add-Line "${name}: $($svc.StartType)" }
+    }
+    $wu = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -ErrorAction SilentlyContinue
+    $au = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue
+    if ($au.UseWUServer -eq 1) { Add-Line "[CHECK] Pointed at WSUS: $($wu.WUServer)" } else { Add-Line 'WSUS: not in use' }
+    if ($wu.TargetReleaseVersionInfo) { Add-Line "Version pinned by policy: $($wu.TargetReleaseVersionInfo)" }
+
+    # --- Windows Update failures ---
+    Add-Line ''
+    Add-Line "=== UPDATE FAILURES (last $days days) ==="
+    $filter = @{
+        LogName      = 'System'
+        ProviderName = 'Microsoft-Windows-WindowsUpdateClient'
+        Id           = 20
+        StartTime    = (Get-Date).AddDays(-$days)
+    }
+    $failures = @(Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue)
+    $codes = @()
+    $ignored = 0
+    foreach ($e in $failures) {
+        # Skip Store apps, and feature upgrades to the version this PC is already on
+        $msg = [string]$e.Message
+        if ($msg -match ':\s*9[A-Z0-9]{11}-' -or ($release -and $msg -match "version $release")) { $ignored++; continue }
+        $codes += [regex]::Matches([string]$e.Message, '0x[0-9a-fA-F]{8}') | ForEach-Object { $_.Value.ToLower() }
+    }
+    if ($failures.Count -eq 0) { Add-Line 'None logged' }
+    $failures | Select-Object -First 5 | ForEach-Object {
+        Add-Line "$($_.TimeCreated)  $(([string]$_.Message) -replace '\s+', ' ')"
+    }
+
+    # --- CBS ---
+    Add-Line ''
+    Add-Line '=== CBS ERRORS (newest 3 logs, repeats removed) ==='
+    $hits = @(Get-ChildItem "$env:windir\Logs\CBS\*.log" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime | Select-Object -Last 3 |
+        Select-String -Pattern ', Error\s', 'HRESULT = 0x8', 'status: 0x8' -ErrorAction SilentlyContinue)
+    $seen = @{}
+    $lines = New-Object System.Collections.Generic.List[string]
+    $badPackages = @{}
+    foreach ($hit in $hits) {
+        $line = $hit.Line -replace '\s+', ' '
+        $body = $line -replace '^\S+ \S+ ', ''
+        if (-not $seen.ContainsKey($body)) { $seen[$body] = $true; $lines.Add($line) }
+        if ($line -match 'STORE_CORRUPTION|Mark store corruption flag') {
+            $name = if ($line -match "([\w.-]+~31bf3856ad364e35~[\w-]*~[\w-]*~\d+(?:\.\d+)+)") { $Matches[1] } else { '(package not named)' }
+            $badPackages[$name] = $line.Substring(0, [math]::Min(19, $line.Length))
+        }
+    }
+    if ($lines.Count -eq 0) { Add-Line 'None found' }
+    $lines | Select-Object -Last 12 | ForEach-Object { Add-Line $_ }
+
+    # --- Verdict ---
+    Add-Line ''
+    Add-Line '=== VERDICT ==='
+    if ($pending) { Add-Line '1st: reboot, then retry the update.' }
+    if ($badPackages.Count -gt 0) {
+        Add-Line 'MAIN SUSPECT: CBS logged component store corruption, in:'
+        $badPackages.GetEnumerator() | Select-Object -First 10 | ForEach-Object { Add-Line "    $($_.Key) (last logged $($_.Value))" }
+        Add-Line '    Try once: DISM /Online /Cleanup-Image /RestoreHealth'
+    }
+    if ($ignored -gt 0) { Add-Line "Ignored $ignored failure(s): Store apps, or upgrades to the version already installed." }
+    if ($codes.Count -eq 0 -and $badPackages.Count -eq 0) {
+        Add-Line 'No Windows Update error code logged. Use any [CHECK] lines and the CBS lines above.'
+    }
+    $codes | Group-Object | Sort-Object Count -Descending | ForEach-Object {
+        $cause, $fix = (Get-Advice $_.Name) -split ' \| ', 2
+        Add-Line "$($_.Name) (x$($_.Count)): $cause"
+        Add-Line "    Try once: $fix"
+    }
+    if ($codes.Count -gt 0 -or $badPackages.Count -gt 0) { Add-Line 'Still failing after one fix? Go to the in-place upgrade.' }
+
+    if ($field -and (Get-Command Ninja-Property-Set -ErrorAction SilentlyContinue)) {
+        Ninja-Property-Set $field ($report -join "`r`n") | Out-Null
+    }
+
+    # Print everything in one block, last
+    Write-Host ("`r`n" + ($report -join "`r`n"))
+}
